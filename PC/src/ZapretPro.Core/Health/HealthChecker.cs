@@ -178,6 +178,9 @@ public sealed class HealthChecker : IHealthProbe, IZapretSpeedProbe
 
         if (!Targets.TryGetValue(service, out var urls))
             return ("неизвестный сервис", null, null);
+        // Ещё и настоящий видеосервер: провайдер режет именно его — сайт открывается, а ролики нет
+        if (service == Service.YouTube && await YouTubeVideoServer.FindAsync(ct) is { } video)
+            urls = [.. urls, YouTubeVideoServer.ProbeUrl(video)];
 
         var results = await Task.WhenAll(urls.Select(async u => (Url: u, Problem: await OpenAsync(http, u, ct))));
         var failed = results.Where(r => r.Problem is not null).ToList();

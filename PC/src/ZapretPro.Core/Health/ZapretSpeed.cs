@@ -45,13 +45,15 @@ public static class ZapretSpeed
 
     public static async Task<(int Ok, int Total, double Milliseconds)> QuickCheckAsync(CancellationToken ct)
     {
-        var results = await Task.WhenAll(Urls.Select(url => FetchAsync(url, QuickTimeout, download: false, ct)));
+        var urls = await UrlsAsync(ct);
+        var results = await Task.WhenAll(urls.Select(url => FetchAsync(url, QuickTimeout, download: false, ct)));
         return Sum(results, QuickTimeout);
     }
 
     public static async Task<(int Ok, int Total, double Milliseconds)> MeasureAsync(CancellationToken ct)
     {
-        var results = await Task.WhenAll(Urls.Select(async url =>
+        var urls = await UrlsAsync(ct);
+        var results = await Task.WhenAll(urls.Select(async url =>
         {
             // Второй раз — только если первый удался: он точнее (DNS и TLS уже прогреты), а провал
             // повторять незачем — это лишние секунды ожидания
@@ -64,9 +66,16 @@ public static class ZapretSpeed
         return Sum(results, Timeout);
     }
 
+    /// <summary>
+    /// Плюс настоящий видеосервер, если уже знаем его: без него альт, при котором сайт открывается,
+    /// а ролики нет, выглядел рабочим и даже самым быстрым.
+    /// </summary>
+    private static async Task<string[]> UrlsAsync(CancellationToken ct) =>
+        await YouTubeVideoServer.FindAsync(ct) is { } video ? [.. Urls, YouTubeVideoServer.ProbeUrl(video)] : Urls;
+
     /// <summary>Не открылся адрес — штраф как за двойной тайм-аут: медленный, но рабочий альт лучше неработающего.</summary>
     private static (int Ok, int Total, double Milliseconds) Sum(double?[] results, TimeSpan timeout) =>
-        (results.Count(r => r is not null), Urls.Length, results.Sum(r => r ?? timeout.TotalMilliseconds * 2));
+        (results.Count(r => r is not null), results.Length, results.Sum(r => r ?? timeout.TotalMilliseconds * 2));
 
     private static async Task<double?> FetchAsync(string url, TimeSpan timeout, bool download, CancellationToken ct)
     {

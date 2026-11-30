@@ -308,12 +308,22 @@
                                      PreviewMouseWheel="List_PreviewMouseWheel"/>
                         </Expander>
                     </Border>
-                    <Button x:Name="BenchmarkButton" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="Benchmark_Click">
-                        <StackPanel Orientation="Horizontal">
-                            <Path Style="{StaticResource ButtonIcon}" Data="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>
-                            <TextBlock x:Name="BenchmarkText" Text="Замерить скорость альтов"/>
-                        </StackPanel>
-                    </Button>
+                    <WrapPanel Orientation="Horizontal">
+                        <Button x:Name="BenchmarkButton" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Click="Benchmark_Click"
+                                ToolTip="Проверяет альты, пока не найдёт несколько быстрых, и берёт самый быстрый">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Style="{StaticResource ButtonIcon}" Data="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/>
+                                <TextBlock x:Name="BenchmarkText" Text="Замерить скорость альтов"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="BenchmarkAllButton" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Left" Margin="8,0,0,0"
+                                Click="BenchmarkAll_Click" ToolTip="Проверяет все альты до одного — дольше, зато видно всю таблицу и можно выбрать руками">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Style="{StaticResource ButtonIcon}" Data="M4 6h16M4 12h16M4 18h10"/>
+                                <TextBlock Text="Замерить все альты"/>
+                            </StackPanel>
+                        </Button>
+                    </WrapPanel>
                     <TextBlock x:Name="BenchmarkCaption" Style="{StaticResource Caption}"/>
                 </StackPanel>
             </Border>

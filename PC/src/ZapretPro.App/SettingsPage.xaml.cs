@@ -319,7 +319,7 @@ public partial class SettingsPage : UserControl
         ModeHint.Text = mode switch
         {
             StrategyModes.Fastest => settings.StrategyBenchmarkAt is { } at
-                ? $"Программа замерила все альты {at.ToLocalTime():dd.MM в HH:mm} и взяла самый быстрый. Замер повторяется раз в неделю и если альт перестал работать."
+                ? $"Программа замерила альты {at.ToLocalTime():dd.MM в HH:mm} и взяла самый быстрый. Замер повторяется раз в неделю и если альт перестал работать. Чтобы проверить все до одного — «Замерить все альты»."
                 : "При включении программа замерит все альты (пару минут) и возьмёт самый быстрый.",
             StrategyModes.Manual => "Работает только выбранный альт. Если с ним что-то не откроется — это пойдёт через VPN.",
             _ => "Программа пробует альты по очереди и оставляет первый, при котором всё открывается.",
@@ -357,6 +357,7 @@ public partial class SettingsPage : UserControl
         StrategiesList.SelectedItem = rows.FirstOrDefault(r => r.Key == selected);
 
         BenchmarkButton.IsEnabled = _engine.IsOn && !status.Measuring;
+        BenchmarkAllButton.IsEnabled = BenchmarkButton.IsEnabled;
         BenchmarkText.Text = status.Measuring ? $"Замеряю… {status.StrategyNumber} из {status.StrategyCount}" : "Замерить скорость альтов";
         BenchmarkCaption.Text = _engine.IsOn ? "Пару минут YouTube и Discord могут подтормаживать" : "Доступно, когда FiolKid включён";
     }
@@ -395,9 +396,18 @@ public partial class SettingsPage : UserControl
 
     private async void Benchmark_Click(object sender, RoutedEventArgs e)
     {
-        BenchmarkButton.IsEnabled = false;
-        Toast?.Invoke("Замеряю все альты — пару минут YouTube и Discord могут подтормаживать");
+        BenchmarkButton.IsEnabled = BenchmarkAllButton.IsEnabled = false;
+        Toast?.Invoke("Подбираю самый быстрый альт — пару минут YouTube и Discord могут подтормаживать");
         await _engine.BenchmarkStrategiesAsync();
+        Refresh();
+    }
+
+    private async void BenchmarkAll_Click(object sender, RoutedEventArgs e)
+    {
+        BenchmarkButton.IsEnabled = BenchmarkAllButton.IsEnabled = false;
+        Toast?.Invoke("Замеряю все альты до одного — это несколько минут, YouTube и Discord могут подтормаживать");
+        StrategiesExpander.IsExpanded = true;
+        await _engine.BenchmarkStrategiesAsync(all: true);
         Refresh();
     }
 

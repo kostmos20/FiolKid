@@ -345,14 +345,17 @@ public sealed class Watchdog
         }
     }
 
-    /// <summary>Кнопка «Замерить сейчас»: все альты по скорости, затем самый быстрый.</summary>
-    public async Task BenchmarkAsync(CancellationToken ct)
+    /// <summary>
+    /// Кнопка «Замерить сейчас»: альты по скорости, затем самый быстрый. <paramref name="all"/> — проверить все до
+    /// одного, не останавливаясь на нескольких быстрых: чтобы увидеть всю таблицу и выбрать альт руками.
+    /// </summary>
+    public async Task BenchmarkAsync(CancellationToken ct, bool all = false)
     {
         await _zapretGate.WaitAsync(ct);
         try
         {
             if (_state != ZapretState.Stopped && _speed is not null)
-                await BenchmarkCoreAsync(ct);
+                await BenchmarkCoreAsync(ct, all);
         }
         finally
         {
@@ -408,7 +411,7 @@ public sealed class Watchdog
     /// загрузки только у лучших. Самый быстрый становится текущим; если с ним что-то не открылось —
     /// обычный перебор с него.
     /// </summary>
-    private async Task BenchmarkCoreAsync(CancellationToken ct)
+    private async Task BenchmarkCoreAsync(CancellationToken ct, bool all = false)
     {
         var strategies = _zapret.Strategies;
         _failures = 0;
@@ -423,7 +426,7 @@ public sealed class Watchdog
             // сейчас выберем альт заново
             ClearZapretFallback();
 
-            Write($"Подбираю самый быстрый альт ({strategies.Count} шт.)");
+            Write(all ? $"Замеряю все альты подряд ({strategies.Count} шт.)" : $"Подбираю самый быстрый альт ({strategies.Count} шт.)");
             var started = _time.GetUtcNow();
             var screened = new Dictionary<string, StrategyScore>();
             var driverBroken = false;
@@ -443,7 +446,7 @@ public sealed class Watchdog
                 }
                 screened[id] = score;
                 // Нашлось несколько быстрых и полностью рабочих — остальные вряд ли окажутся заметно лучше
-                if (screened.Values.Count(s => s.AllOk && s.Milliseconds <= _options.FastScreenMilliseconds) >= _options.Finalists)
+                if (!all && screened.Values.Count(s => s.AllOk && s.Milliseconds <= _options.FastScreenMilliseconds) >= _options.Finalists)
                 {
                     Write("Нашлось достаточно быстрых альтов — остальные не проверяю");
                     break;
@@ -497,6 +500,12 @@ public sealed class Watchdog
             return;
         }
         Write($"Самый быстрый альт: «{best.Id}» ({best.Milliseconds / 1000:0.0} с)");
+        // Альт выбран руками — замер только для таблицы, возвращаемся к выбранному
+        if (ManualIndex(_settings.Load()) is { } manual)
+        {
+            await SearchAsync(manual, ct, only: true);
+            return;
+        }
         _settings.Update(s => s.LastStrategyId = best.Id);
         await SearchAsync(IndexOf(best.Id), ct);
     }

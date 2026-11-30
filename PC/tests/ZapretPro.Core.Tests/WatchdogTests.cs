@@ -138,6 +138,45 @@ public sealed class WatchdogTests : IDisposable
     }
 
     [Fact]
+    public async Task Measure_all_button_checks_every_alt_without_stopping_early()
+    {
+        var speed = new FakeSpeed(_zapret) { ["general"] = (4, 500), ["ALT"] = (4, 600), ["ALT2"] = (4, 700), ["ALT3"] = (4, 100) };
+        var watchdog = new Watchdog(_zapret, _telegram, _vpn, _probe, _settings,
+            new WatchdogOptions { WarmUp = TimeSpan.Zero, ScreenWarmUp = TimeSpan.Zero, MinSwitchInterval = TimeSpan.Zero }, _time, speed);
+        _zapret.Works("general", "ALT", "ALT2", "ALT3");
+        _settings.Update(s => s.StrategyMode = StrategyModes.Fastest);
+        await watchdog.StartAsync(default);
+        Assert.DoesNotContain("ALT3", _zapret.Started);
+
+        await watchdog.BenchmarkAsync(default, all: true);
+
+        // Проверены все, и самый быстрый оказался последним
+        Assert.Contains("ALT3", _zapret.Started);
+        Assert.All(_settings.Load().StrategyBenchmark!, b => Assert.True(b.Milliseconds >= 0, b.Id));
+        Assert.Equal("ALT3", _zapret.Current);
+    }
+
+    [Fact]
+    public async Task Measuring_in_manual_mode_keeps_the_chosen_alt()
+    {
+        var speed = new FakeSpeed(_zapret) { ["general"] = (4, 500), ["ALT"] = (4, 600), ["ALT2"] = (4, 700), ["ALT3"] = (4, 100) };
+        var watchdog = new Watchdog(_zapret, _telegram, _vpn, _probe, _settings,
+            new WatchdogOptions { WarmUp = TimeSpan.Zero, ScreenWarmUp = TimeSpan.Zero, MinSwitchInterval = TimeSpan.Zero }, _time, speed);
+        _zapret.Works("general", "ALT", "ALT2", "ALT3");
+        _settings.Update(s =>
+        {
+            s.StrategyMode = StrategyModes.Manual;
+            s.ManualStrategyId = "ALT";
+        });
+        await watchdog.StartAsync(default);
+
+        await watchdog.BenchmarkAsync(default, all: true);
+
+        Assert.Equal("ALT", _zapret.Current);
+        Assert.Equal(4, _settings.Load().StrategyBenchmark!.Count);
+    }
+
+    [Fact]
     public async Task Fastest_mode_screens_previous_winner_first()
     {
         var speed = new FakeSpeed(_zapret) { ["general"] = (0, 9000), ["ALT"] = (0, 9000), ["ALT2"] = (0, 9000), ["ALT3"] = (4, 300) };

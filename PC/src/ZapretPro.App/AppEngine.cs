@@ -862,14 +862,17 @@ public sealed class AppEngine
             _ = Task.Run(() => _watchdog.ApplyStrategySettingsAsync(cts.Token));
     }
 
-    /// <summary>Замерить скорость всех альтов сейчас (пару минут YouTube и Discord будут подтормаживать).</summary>
-    public async Task BenchmarkStrategiesAsync()
+    /// <summary>
+    /// Замерить скорость альтов сейчас (пару минут YouTube и Discord будут подтормаживать).
+    /// <paramref name="all"/> — все до одного, без остановки на нескольких быстрых.
+    /// </summary>
+    public async Task BenchmarkStrategiesAsync(bool all = false)
     {
         if (_cts is not { IsCancellationRequested: false } cts)
             return;
         try
         {
-            await Task.Run(() => _watchdog.BenchmarkAsync(cts.Token));
+            await Task.Run(() => _watchdog.BenchmarkAsync(cts.Token, all));
         }
         catch (OperationCanceledException)
         {
