@@ -21,17 +21,18 @@ public interface IZapretRunner
 
 /// <summary>
 /// Запускает и останавливает winws.exe (zapret + драйвер WinDivert) с выбранной стратегией.
-/// Ожидаемая раскладка папки: bin\ (winws.exe, WinDivert, *.bin), lists\, strategies.json.
+/// Ожидаемая раскладка папки: bin\ (winws.exe, WinDivert, *.bin), lists\, strategies.json;
+/// для стратегий zapret 2 — v2\bin\ (winws2.exe, свой WinDivert, *.bin), v2\lists\, v2\lua\.
 /// </summary>
 public sealed class ZapretManager : IZapretRunner
 {
-    private const string WinwsName = "winws";
+    // Оба движка держат WinDivert и перехватывают одни и те же соединения: одновременно — только один
+    private static readonly string[] EngineNames = ["winws", "winws2"];
 
     // Если winws не принял аргументы или не смог загрузить драйвер, он завершается почти сразу.
     private static readonly TimeSpan StartupGrace = TimeSpan.FromSeconds(1.5);
 
-    private readonly string _binDir;
-    private readonly string _listsDir;
+    private readonly string _zapretDir;
     private readonly string _strategiesPath;
     private readonly OutputTail _output = new();
     private IReadOnlyList<Strategy>? _strategies;
@@ -43,8 +44,7 @@ public sealed class ZapretManager : IZapretRunner
 
     public ZapretManager(string zapretDir)
     {
-        _binDir = Path.Combine(zapretDir, "bin");
-        _listsDir = Path.Combine(zapretDir, "lists");
+        _zapretDir = zapretDir;
         _strategiesPath = Path.Combine(zapretDir, "strategies.json");
     }
 
@@ -66,7 +66,9 @@ public sealed class ZapretManager : IZapretRunner
         LastError = null;
         DriverBroken = false;
 
-        var winws = Path.Combine(_binDir, "winws.exe");
+        var engine = Layout(strategy);
+        var winws = engine.Exe;
+        var name = Path.GetFileNameWithoutExtension(winws);
         if (!File.Exists(winws))
         {
             // Чаще всего его удалил или заблокировал антивирус
@@ -74,14 +76,15 @@ public sealed class ZapretManager : IZapretRunner
             return false;
         }
 
-        EnsureUserLists();
+        EnsureUserLists(engine.Lists);
         _output.Clear();
 
         var process = new Process
         {
-            StartInfo = new ProcessStartInfo(winws, strategy.BuildArguments(_binDir, _listsDir))
+            // Рабочая папка — bin: оттуда стратегии на Lua (blobs.lua) берут файлы-приманки
+            StartInfo = new ProcessStartInfo(winws, strategy.BuildArguments(engine.Bin, engine.Lists, engine.Lua))
             {
-                WorkingDirectory = _binDir,
+                WorkingDirectory = engine.Bin,
                 UseShellExecute = false,
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
@@ -95,7 +98,7 @@ public sealed class ZapretManager : IZapretRunner
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
-            LastError = $"Не удалось запустить winws: {e.Message}";
+            LastError = $"Не удалось запустить {name}: {e.Message}";
             process.Dispose();
             return false;
         }
@@ -130,7 +133,7 @@ public sealed class ZapretManager : IZapretRunner
                 return false;
             }
 
-            LastError = $"winws завершился с кодом {exitCode} на стратегии «{strategy.Id}»: {tail}";
+            LastError = $"{name} завершился с кодом {exitCode} на стратегии «{strategy.Id}»: {tail}";
             return false;
         }
 
@@ -167,20 +170,36 @@ public sealed class ZapretManager : IZapretRunner
     }
 
     /// <summary>
-    /// Два winws одновременно мешают друг другу, поэтому перед запуском закрываем любые другие,
-    /// в том числе от zapret-discord-youtube, если его запускали вручную.
+    /// Два winws одновременно мешают друг другу, поэтому перед запуском закрываем любые другие — и winws,
+    /// и winws2, в том числе от zapret-discord-youtube, если его запускали вручную.
     /// </summary>
     private static void KillStrayWinws()
     {
-        foreach (var process in Process.GetProcessesByName(WinwsName))
+        foreach (var engine in EngineNames)
         {
-            using (process)
-                ChildProcesses.KillTree(process);
+            foreach (var process in Process.GetProcessesByName(engine))
+            {
+                using (process)
+                    ChildProcesses.KillTree(process);
+            }
         }
     }
 
+    /// <summary>Где лежат exe, приманки, списки и Lua-скрипты для движка стратегии.</summary>
+    internal (string Exe, string Bin, string Lists, string? Lua) Layout(Strategy strategy)
+    {
+        if (!strategy.IsWinws2)
+        {
+            var bin = Path.Combine(_zapretDir, "bin");
+            return (Path.Combine(bin, "winws.exe"), bin, Path.Combine(_zapretDir, "lists"), null);
+        }
+        var root = Path.Combine(_zapretDir, "v2");
+        var bin2 = Path.Combine(root, "bin");
+        return (Path.Combine(bin2, "winws2.exe"), bin2, Path.Combine(root, "lists"), Path.Combine(root, "lua"));
+    }
+
     /// <summary>Стратегии Flowseal ссылаются на пользовательские списки; без файлов winws не стартует.</summary>
-    private void EnsureUserLists()
+    private static void EnsureUserLists(string listsDir)
     {
         // Те же заглушки, что создаёт service.bat Flowseal
         WriteIfMissing("list-general-user.txt", "domain.example.abc");
@@ -189,7 +208,7 @@ public sealed class ZapretManager : IZapretRunner
 
         void WriteIfMissing(string name, string content)
         {
-            var path = Path.Combine(_listsDir, name);
+            var path = Path.Combine(listsDir, name);
             if (!File.Exists(path))
                 File.WriteAllText(path, content + Environment.NewLine);
         }

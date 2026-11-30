@@ -32,7 +32,24 @@ public sealed class ZapretFilesTests : IDisposable
             Assert.DoesNotContain("^", s.Args);
             Assert.Contains("{lists}list-general.txt", s.Args);
             Assert.Contains("{lists}list-exclude.txt", s.Args);
+            // Lua-скрипты есть только у zapret 2
+            Assert.Equal(s.IsWinws2, s.Args.Contains("{lua}"));
+            Assert.Equal(s.IsWinws2, s.Id.StartsWith("2.0 "));
         });
+    }
+
+    [Fact]
+    public void Zapret2_strategies_come_after_old_ones_and_youtube_ws_is_last()
+    {
+        var strategies = StrategyFile.Load(StrategiesPath).Strategies;
+
+        // Старые альты 1.10.4 — первыми: у кого они работают, для тех ничего не меняется
+        var firstV2 = strategies.FindIndex(s => s.IsWinws2);
+        Assert.True(firstV2 > 0);
+        Assert.All(strategies.Skip(firstV2), s => Assert.True(s.IsWinws2, s.Id));
+        Assert.Contains(strategies, s => s.Id == "2.0 ALT9");
+        // «YouTube WS» медленные — последний шанс перед VPN
+        Assert.Equal(["2.0 YouTube WS", "2.0 YouTube WS2"], strategies.TakeLast(2).Select(s => s.Id));
     }
 
     [Fact]
@@ -42,12 +59,16 @@ public sealed class ZapretFilesTests : IDisposable
         if (release is null)
             return; // tools\fetch-deps.ps1 ещё не запускали
 
+        var release2 = Path.Combine(Path.GetDirectoryName(release)!, "zapret2");
         foreach (var strategy in StrategyFile.Load(StrategiesPath).Strategies)
         {
-            var args = strategy.BuildArguments(Path.Combine(release, "bin"), Path.Combine(release, "lists"));
+            var dir = strategy.IsWinws2 ? release2 : release;
+            var args = strategy.BuildArguments(Path.Combine(dir, "bin"), Path.Combine(dir, "lists"), Path.Combine(dir, "lua"));
             foreach (Match m in Regex.Matches(args, "\"([^\"]+)\""))
             {
                 var path = m.Groups[1].Value;
+                if (!Path.IsPathRooted(path))
+                    continue; // --name="Domain Quic" у zapret 2 — название, а не файл
                 if (path.EndsWith("-user.txt"))
                     continue; // создаёт ZapretManager при запуске
                 Assert.True(File.Exists(path), $"{strategy.Id}: нет файла {path}");
@@ -62,6 +83,47 @@ public sealed class ZapretFilesTests : IDisposable
 
         Assert.Equal(@"--a=""C:\Program Files\O\bin\f.bin"" --b=""C:\Program Files\O\lists\l.txt""",
             strategy.BuildArguments(@"C:\Program Files\O\bin", @"C:\Program Files\O\lists\"));
+    }
+
+    [Fact]
+    public void BuildArguments_substitutes_lua_folder()
+    {
+        var strategy = new Strategy("x", "--lua-init=@\"{lua}blobs.lua\" --hostlist=\"{lists}l.txt\"", Strategy.Winws2);
+
+        Assert.Equal(@"--lua-init=@""C:\O\v2\lua\blobs.lua"" --hostlist=""C:\O\v2\lists\l.txt""",
+            strategy.BuildArguments(@"C:\O\v2\bin", @"C:\O\v2\lists", @"C:\O\v2\lua"));
+    }
+
+    [Fact]
+    public void StrategyFile_reads_engine_and_rejects_unknown_one()
+    {
+        Directory.CreateDirectory(_dir);
+        var path = Path.Combine(_dir, "s.json");
+
+        File.WriteAllText(path, """{"strategies": [{"id":"a","args":"x"},{"id":"b","args":"y","engine":"winws2"}]}""");
+        var file = StrategyFile.Load(path);
+        Assert.False(file.Strategies[0].IsWinws2);
+        Assert.True(file.Strategies[1].IsWinws2);
+
+        File.WriteAllText(path, """{"strategies": [{"id":"a","args":"x","engine":"winws3"}]}""");
+        Assert.Throws<InvalidDataException>(() => StrategyFile.Load(path));
+    }
+
+    [Fact]
+    public void ZapretManager_runs_each_engine_from_its_own_folder()
+    {
+        var zapret = new ZapretManager(@"C:\FiolKid\zapret");
+
+        var old = zapret.Layout(new Strategy("a", "x"));
+        Assert.Equal(@"C:\FiolKid\zapret\bin\winws.exe", old.Exe);
+        Assert.Equal(@"C:\FiolKid\zapret\lists", old.Lists);
+        Assert.Null(old.Lua);
+
+        var v2 = zapret.Layout(new Strategy("b", "y", Strategy.Winws2));
+        Assert.Equal(@"C:\FiolKid\zapret\v2\bin\winws2.exe", v2.Exe);
+        Assert.Equal(@"C:\FiolKid\zapret\v2\bin", v2.Bin);
+        Assert.Equal(@"C:\FiolKid\zapret\v2\lists", v2.Lists);
+        Assert.Equal(@"C:\FiolKid\zapret\v2\lua", v2.Lua);
     }
 
     [Fact]
@@ -90,6 +152,18 @@ public sealed class ZapretFilesTests : IDisposable
         Assert.False(await zapret.StartAsync(zapret.Strategies[0], default));
         Assert.Contains("winws.exe", zapret.LastError);
         Assert.False(zapret.IsRunning);
+    }
+
+    [Fact]
+    public async Task ZapretManager_reports_missing_winws2()
+    {
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(_dir).FullName, "strategies.json"),
+            """{"strategies": [{"id":"a","args":"x","engine":"winws2"}]}""");
+        var zapret = new ZapretManager(_dir);
+
+        Assert.False(await zapret.StartAsync(zapret.Strategies[0], default));
+        Assert.Contains(Path.Combine("v2", "bin", "winws2.exe"), zapret.LastError);
+        Assert.False(zapret.DriverBroken);
     }
 
     [Fact]

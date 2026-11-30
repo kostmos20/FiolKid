@@ -43,6 +43,8 @@ public sealed record WatchdogOptions
     /// <summary>Пауза после смены стратегии, прежде чем проверять.</summary>
     public TimeSpan WarmUp { get; init; } = TimeSpan.FromSeconds(1.5);
     public int FailuresBeforeSwitch { get; init; } = 2;
+    /// <summary>Сколько склеек «YouTube от одного альта, Discord от другого» пробовать за один перебор.</summary>
+    public int MaxCombos { get; init; } = 3;
     /// <summary>
     /// Не чаще этого — новый перебор стратегий. При массовых блокировках иначе программа металась бы
     /// без конца: перезапуски zapret и замеры скорости выкидывают из игр и забивают канал.
@@ -102,6 +104,11 @@ public sealed class Watchdog
     // ---- zapret ----
     private ZapretState _state = ZapretState.Stopped;
     private int _current = -1;
+    /// <summary>
+    /// Склейки двух альтов (YouTube от одного, Discord от другого). Индексы склеек идут после альтов из списка:
+    /// _current = Strategies.Count + i.
+    /// </summary>
+    private readonly List<Strategy> _combos = [];
     private int _failures;
     private DateTimeOffset _lastSearch;
     private string? _lastError;
@@ -168,8 +175,8 @@ public sealed class Watchdog
             {
                 return new WatchdogStatus(
                     _state,
-                    _current >= 0 ? _zapret.Strategies[_current].Id : null,
-                    _current + 1,
+                    _current >= 0 ? StrategyAt(_current).Id : null,
+                    Math.Min(_current + 1, SafeCount()),
                     SafeCount(),
                     MergedReport(),
                     _telegram.IsRunning,
@@ -422,7 +429,7 @@ public sealed class Watchdog
             var driverBroken = false;
             foreach (var index in ScreeningOrder())
             {
-                var id = strategies[index].Id;
+                var id = StrategyAt(index).Id;
                 var score = await TryStrategyAsync(index, _options.ScreenWarmUp, _speed!.QuickCheckZapretAsync, ct);
                 if (score is null)
                 {
@@ -503,8 +510,8 @@ public sealed class Watchdog
     {
         _current = index;
         Notify();
-        var id = _zapret.Strategies[index].Id;
-        if (!await _zapret.StartAsync(_zapret.Strategies[index], ct))
+        var id = StrategyAt(index).Id;
+        if (!await _zapret.StartAsync(StrategyAt(index), ct))
         {
             Write($"Альт «{id}» не запустился: {_zapret.LastError}");
             return null;
@@ -612,7 +619,7 @@ public sealed class Watchdog
             if (_state != ZapretState.Failed && !_zapret.IsRunning && _current >= 0)
             {
                 Write("winws не работает — перезапускаю");
-                if (!await _zapret.StartAsync(_zapret.Strategies[_current], ct))
+                if (!await _zapret.StartAsync(StrategyAt(_current), ct))
                 {
                     _lastError = _zapret.LastError;
                     if (!manual && SwitchBlocked() is { } reason)
@@ -685,23 +692,35 @@ public sealed class Watchdog
         _deferred = false;
         SetState(ZapretState.Searching);
         ClearZapretFallback();
+        // «Следующий после склейки» — это начало списка
+        if (start < 0 || start >= strategies.Count + _combos.Count)
+            start = 0;
 
         var best = (Ok: 0, Index: -1, Missing: (IReadOnlyList<Service>)ZapretServices);
         var startErrors = 0;
         var driverBroken = false;
+        // На каких альтах открылся только YouTube и только Discord — кандидаты для склейки
+        var youtubeOnly = new List<int>();
+        var discordOnly = new List<int>();
 
-        var count = only ? 1 : strategies.Count;
-        for (var i = 0; i < count; i++)
+        // Начинаем со склейки (сохранённой в прошлый раз) — потом весь список с начала
+        var order = only ? [start]
+            : start >= strategies.Count ? [start, .. Enumerable.Range(0, strategies.Count)]
+            : Enumerable.Range(0, strategies.Count).Select(i => (start + i) % strategies.Count).ToList();
+        var count = order.Count;
+        var combosTried = 0;
+        for (var i = 0; i < order.Count; i++)
         {
-            var index = (start + i) % strategies.Count;
+            var index = order[i];
+            var strategy = StrategyAt(index);
             _current = index;
             Notify();
 
-            if (!await _zapret.StartAsync(strategies[index], ct))
+            if (!await _zapret.StartAsync(strategy, ct))
             {
                 startErrors++;
                 _lastError = _zapret.LastError;
-                Write($"Стратегия «{strategies[index].Id}» не запустилась: {_zapret.LastError}");
+                Write($"Стратегия «{strategy.Id}» не запустилась: {_zapret.LastError}");
                 // Не открылся драйвер — остальные стратегии упадут так же, перебирать бессмысленно
                 if (_zapret.DriverBroken)
                 {
@@ -724,7 +743,7 @@ public sealed class Watchdog
 
             var missing = ZapretServices.Where(s => !report[s]).ToList();
             var ok = ZapretServices.Length - missing.Count;
-            Write($"Стратегия «{strategies[index].Id}»: открылось {ok} из {ZapretServices.Length}");
+            Write($"Стратегия «{strategy.Id}»: открылось {ok} из {ZapretServices.Length}");
             if (missing.Count == 0)
             {
                 _lastError = null;
@@ -736,6 +755,18 @@ public sealed class Watchdog
 
             if (ok > best.Ok)
                 best = (ok, index, missing);
+            if (index < strategies.Count && missing.Count == 1)
+                (missing[0] == Service.Discord ? youtubeOnly : discordOnly).Add(index);
+
+            // Список кончился, ни один альт не открыл всё — пробуем склеить YouTube от одного и Discord от другого
+            if (i == order.Count - 1 && !only && combosTried < _options.MaxCombos
+                && NextCombo(youtubeOnly, discordOnly, order) is { } combo)
+            {
+                combosTried++;
+                Write($"Ни один альт не открыл всё сразу — склеиваю: YouTube от «{StrategyAt(combo.YouTube).Id}», " +
+                      $"Discord от «{StrategyAt(combo.Discord).Id}»");
+                order.Add(combo.Index);
+            }
         }
 
         _needsReboot = driverBroken;
@@ -743,12 +774,12 @@ public sealed class Watchdog
             Write("Нужна перезагрузка компьютера: драйвер zapret завис");
 
         // Лучший и так запущен последним (например, единственный выбранный вручную) — не перезапускаем
-        if (best.Index >= 0 && (best.Index == _current && _zapret.IsRunning || await _zapret.StartAsync(strategies[best.Index], ct)))
+        if (best.Index >= 0 && (best.Index == _current && _zapret.IsRunning || await _zapret.StartAsync(StrategyAt(best.Index), ct)))
         {
             _current = best.Index;
             lock (_sync)
                 _zapretFallback.UnionWith(best.Missing);
-            Write($"Полностью не помогла ни одна стратегия, оставляю «{strategies[best.Index].Id}», " +
+            Write($"Полностью не помогла ни одна стратегия, оставляю «{StrategyAt(best.Index).Id}», " +
                   $"через запасной канал: {string.Join(", ", best.Missing)}");
             SetState(ZapretState.Partial);
         }
@@ -760,12 +791,32 @@ public sealed class Watchdog
                 _zapretFallback.UnionWith(ZapretServices);
             if (driverBroken)
                 _lastError = _zapret.LastError;
-            else if (startErrors == count)
+            else if (startErrors == order.Count)
                 _lastError = $"zapret не запускается ни с одной стратегией. Последняя ошибка: {_zapret.LastError}";
             Write("Ни одна стратегия не помогла — YouTube и Discord через запасной канал");
             SetState(ZapretState.Failed);
         }
         RequestVpn();
+    }
+
+    /// <summary>
+    /// Следующая ещё не проверенная склейка: YouTube от альта, где открылся только YouTube, Discord — от альта,
+    /// где открылся только Discord. Альты берём в порядке проверки, движок у обоих должен быть один.
+    /// </summary>
+    private (int Index, int YouTube, int Discord)? NextCombo(List<int> youtubeOnly, List<int> discordOnly, List<int> tried)
+    {
+        foreach (var youtube in youtubeOnly)
+        {
+            foreach (var discord in discordOnly)
+            {
+                if (StrategyCombiner.Combine(StrategyAt(youtube), StrategyAt(discord)) is not { } combo)
+                    continue;
+                var index = AddCombo(combo);
+                if (!tried.Contains(index))
+                    return (index, youtube, discord);
+            }
+        }
+        return null;
     }
 
     private void ClearZapretFallback()
@@ -1235,8 +1286,15 @@ public sealed class Watchdog
 
     private void Remember(int index)
     {
-        var id = _zapret.Strategies[index].Id;
+        var id = StrategyAt(index).Id;
         _settings.Update(s => s.LastStrategyId = id);
+    }
+
+    /// <summary>Альт из списка или склейка (индекс за концом списка).</summary>
+    private Strategy StrategyAt(int index)
+    {
+        var strategies = _zapret.Strategies;
+        return index < strategies.Count ? strategies[index] : _combos[index - strategies.Count];
     }
 
     private int IndexOf(string? id)
@@ -1249,7 +1307,28 @@ public sealed class Watchdog
             if (strategies[i].Id == id)
                 return i;
         }
+        var combo = _combos.FindIndex(c => c.Id == id);
+        if (combo >= 0)
+            return strategies.Count + combo;
+        // Склейка, сохранённая в прошлый раз, — собираем заново из тех же двух альтов
+        if (StrategyCombiner.Parse(id, strategies) is var (youtube, discord)
+            && StrategyCombiner.Combine(youtube, discord) is { } built)
+            return AddCombo(built);
         return -1;
+    }
+
+    private int AddCombo(Strategy combo)
+    {
+        lock (_sync)
+        {
+            var existing = _combos.FindIndex(c => c.Id == combo.Id);
+            if (existing < 0)
+            {
+                _combos.Add(combo);
+                existing = _combos.Count - 1;
+            }
+            return _zapret.Strategies.Count + existing;
+        }
     }
 
     private int SafeCount()

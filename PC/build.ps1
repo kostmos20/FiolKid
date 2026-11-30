@@ -35,22 +35,29 @@ foreach ($app in $apps) {
     Copy-Item (Join-Path $out $app.Exe) (Join-Path $stage $app.Name)
 }
 
-# zapret: winws + WinDivert + файлы-приманки, списки доменов и наши стратегии
+# zapret: winws + WinDivert + файлы-приманки, списки доменов и наши стратегии.
+# zapret 2 (winws2, стратегии на Lua) — в zapret\v2 со своими bin, lists и lua: у него свой WinDivert.dll
+# и свои, более новые списки, а альты 1.10.4 пусть работают как раньше
 $zapret = Join-Path $stage 'zapret'
-New-Item -ItemType Directory -Force (Join-Path $zapret 'lists') | Out-Null
-Copy-Item -Recurse (Join-Path $third 'zapret\bin') $zapret
-foreach ($list in 'ipset-all.txt', 'ipset-exclude.txt', 'list-exclude.txt', 'list-general.txt', 'list-google.txt') {
-    Copy-Item (Join-Path $third "zapret\lists\$list") (Join-Path $zapret 'lists')
+$zapret2 = Join-Path $zapret 'v2'
+$engines = @(@{ From = 'zapret'; To = $zapret }, @{ From = 'zapret2'; To = $zapret2 })
+foreach ($engine in $engines) {
+    New-Item -ItemType Directory -Force (Join-Path $engine.To 'lists') | Out-Null
+    Copy-Item -Recurse (Join-Path $third "$($engine.From)\bin") $engine.To
+    foreach ($list in 'ipset-all.txt', 'ipset-exclude.txt', 'list-exclude.txt', 'list-general.txt', 'list-google.txt') {
+        Copy-Item (Join-Path $third "$($engine.From)\lists\$list") (Join-Path $engine.To 'lists')
+    }
+    # Наши дополнения к исключениям zapret (например, steamserver.net — связь клиента Steam)
+    $exclude = Join-Path $engine.To 'lists\list-exclude.txt'
+    $have = @(Get-Content $exclude -Encoding UTF8 | ForEach-Object { $_.Trim() })
+    $extra = @(Get-Content (Join-Path $root 'data\list-exclude-extra.txt') -Encoding UTF8 |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ -and $have -notcontains $_ })
+    if ($extra.Count -gt 0) {
+        $text = (Get-Content $exclude -Raw -Encoding UTF8).TrimEnd() + "`n" + ($extra -join "`n") + "`n"
+        [IO.File]::WriteAllText($exclude, $text, (New-Object Text.UTF8Encoding $false))
+    }
 }
-# Наши дополнения к исключениям zapret (например, steamserver.net — связь клиента Steam)
-$exclude = Join-Path $zapret 'lists\list-exclude.txt'
-$have = @(Get-Content $exclude -Encoding UTF8 | ForEach-Object { $_.Trim() })
-$extra = @(Get-Content (Join-Path $root 'data\list-exclude-extra.txt') -Encoding UTF8 |
-    ForEach-Object { $_.Trim() } | Where-Object { $_ -and $have -notcontains $_ })
-if ($extra.Count -gt 0) {
-    $text = (Get-Content $exclude -Raw -Encoding UTF8).TrimEnd() + "`n" + ($extra -join "`n") + "`n"
-    [IO.File]::WriteAllText($exclude, $text, (New-Object Text.UTF8Encoding $false))
-}
+Copy-Item -Recurse (Join-Path $third 'zapret2\lua') $zapret2
 Copy-Item (Join-Path $root 'data\strategies.json') $zapret
 
 # Прокси для Telegram

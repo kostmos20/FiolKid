@@ -787,6 +787,56 @@ public sealed class WatchdogTests : IDisposable
     }
 
     [Fact]
+    public async Task Youtube_and_discord_from_different_alts_are_glued_together()
+    {
+        _zapret.MakeCombinable();
+        _zapret.Works("ALT", youtube: true, discord: false);
+        _zapret.Works("ALT2", youtube: false, discord: true);
+        _zapret.Works("ALT + ALT2");
+
+        await _watchdog.StartAsync(default);
+
+        Assert.Equal(ZapretState.Working, State);
+        Assert.Equal("ALT + ALT2", _zapret.Current);
+        Assert.Equal("ALT + ALT2", _watchdog.Status.StrategyId);
+        Assert.DoesNotContain(Service.YouTube, _watchdog.Status.ViaVpn);
+        Assert.DoesNotContain(Service.Discord, _watchdog.Status.ViaVpn);
+        Assert.Equal("ALT + ALT2", _settings.Load().LastStrategyId);
+        // YouTube-профиль от ALT, остальное от ALT2
+        var glued = _zapret.StartedStrategies.Last().Args;
+        Assert.Contains("list-google.txt\" --dpi-desync=ALT ", glued + " ");
+        Assert.Contains("list-general.txt\" --dpi-desync=ALT2 ", glued);
+    }
+
+    [Fact]
+    public async Task Saved_glued_alt_is_rebuilt_after_restart()
+    {
+        _zapret.MakeCombinable();
+        _zapret.Works("ALT + ALT2");
+        _settings.Update(s => s.LastStrategyId = "ALT + ALT2");
+
+        await _watchdog.StartAsync(default);
+
+        Assert.Equal(["ALT + ALT2"], _zapret.Started);
+        Assert.Equal(ZapretState.Working, State);
+    }
+
+    [Fact]
+    public async Task Failed_glue_keeps_best_partial_alt_and_vpn_for_the_rest()
+    {
+        _zapret.MakeCombinable();
+        _zapret.Works("ALT", youtube: true, discord: false);
+        _zapret.Works("ALT2", youtube: false, discord: true);
+
+        await _watchdog.StartAsync(default);
+
+        Assert.Equal(ZapretState.Partial, State);
+        Assert.Contains("ALT + ALT2", _zapret.Started);
+        Assert.Equal("ALT", _zapret.Current);
+        Assert.Contains(Service.Discord, _watchdog.Status.ViaVpn);
+    }
+
+    [Fact]
     public async Task Without_key_ai_is_not_checked()
     {
         _vpn.HasKey = false;
@@ -808,7 +858,14 @@ public sealed class WatchdogTests : IDisposable
             Strategies = ids.Select(id => new Strategy(id, "--fake")).ToList();
         }
 
-        public IReadOnlyList<Strategy> Strategies { get; }
+        /// <summary>Альты с отдельным профилем YouTube, как у Flowseal, — их можно склеивать.</summary>
+        public void MakeCombinable() =>
+            Strategies = Strategies.Select(s => new Strategy(s.Id,
+                $"--wf-tcp=443 --filter-tcp=443 --hostlist=\"{{lists}}list-general.txt\" --dpi-desync={s.Id} --new " +
+                $"--filter-tcp=443 --hostlist=\"{{lists}}list-google.txt\" --dpi-desync={s.Id}")).ToList();
+
+        public IReadOnlyList<Strategy> Strategies { get; private set; }
+        public List<Strategy> StartedStrategies { get; } = [];
         public List<string> Started { get; } = [];
         public string? Current { get; private set; }
         public bool IsRunning { get; private set; }
@@ -829,6 +886,7 @@ public sealed class WatchdogTests : IDisposable
         public Task<bool> StartAsync(Strategy strategy, CancellationToken ct)
         {
             Started.Add(strategy.Id);
+            StartedStrategies.Add(strategy);
             if (Throws)
                 throw new InvalidOperationException("winws упал");
             DriverBroken = BreakDriver;

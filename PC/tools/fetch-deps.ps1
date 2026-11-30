@@ -21,6 +21,15 @@ $deps = @(
         Unzip  = $true
     },
     @{
+        # Новое поколение: winws2 (zapret2, стратегии на Lua) — в том числе альты «YouTube WS» для тех,
+        # у кого ролики YouTube не грузятся совсем. Пока релиз-кандидат, поэтому идёт в дополнение к 1.10.4
+        Name   = 'zapret2'
+        Source = 'Flowseal/zapret-discord-youtube 2.0.0-rc2'
+        Url    = 'https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.0-rc2/zapret-discord-youtube-2.0.0-rc2.zip'
+        Sha256 = 'fcb3588a679413db96793e731cea8762bdd509e9991949dee552732b4228e3cc'
+        Unzip  = $true
+    },
+    @{
         Name   = 'tg-ws-proxy'
         Source = 'Flowseal/tg-ws-proxy v1.11.2'
         Url    = 'https://github.com/Flowseal/tg-ws-proxy/releases/download/v1.11.2/TgWsProxy_windows.exe'

@@ -21,7 +21,7 @@ public static class SystemDiagnostics
     [
         ("v2rayN", "v2rayN"), ("Happ", "Happ"), ("nekoray", "NekoRay"), ("nekobox", "NekoBox"), ("hiddify", "Hiddify"),
         ("Warp-svc", "Cloudflare WARP"), ("Cloudflare WARP", "Cloudflare WARP"), ("AmneziaVPN", "Amnezia VPN"),
-        ("goodbyedpi", "GoodbyeDPI"), ("winws", "другой zapret (winws)"), ("Outline", "Outline"), ("clash", "Clash"),
+        ("goodbyedpi", "GoodbyeDPI"), ("winws", "другой zapret (winws)"), ("winws2", "другой zapret (winws2)"), ("Outline", "Outline"), ("clash", "Clash"),
         ("throne", "Throne"), ("karing", "Karing"), ("xray", "Xray"), ("v2ray", "V2Ray"),
     ];
 
