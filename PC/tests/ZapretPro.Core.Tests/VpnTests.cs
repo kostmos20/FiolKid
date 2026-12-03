@@ -301,6 +301,20 @@ public sealed class VpnTests : IDisposable
     }
 
     [Fact]
+    public void Invoice_site_on_workers_dev_goes_through_vpn()
+    {
+        // Провайдеры обрывают workers.dev после 16 КБ: HTML приходит, скрипты сайта — нет
+        var lists = RouteLists.Load(Path.Combine(AppContext.BaseDirectory, "data", "vpn"));
+        var matcher = new DomainMatcher(lists.Domains[RouteSet.Blocked].Select(d => (d, RouteSet.Blocked)));
+
+        Assert.Equal(RouteSet.Blocked, matcher.Match("finansi.planrazrabotki.workers.dev"));
+        Assert.Equal(RouteSet.Blocked, matcher.Match("workers.dev"));
+        Assert.Null(matcher.Match("notworkers.dev"));
+        // Подсети Cloudflare целиком не добавляем — они общие для тысяч сайтов
+        Assert.DoesNotContain(lists.Networks[RouteSet.Blocked], n => n.Contains(IPAddress.Parse("104.21.41.167")));
+    }
+
+    [Fact]
     public async Task ListUpdater_downloads_once_a_day_and_rejects_garbage()
     {
         var time = new FakeTime();
