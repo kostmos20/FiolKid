@@ -127,6 +127,10 @@ public sealed class AppEngine
             StatusChanged?.Invoke();
         };
         _watchdog.Log += Write;
+        _parts = (WatchdogParts)(loaded.EnabledParts ?? (int)WatchdogParts.All) & WatchdogParts.All;
+        if (_parts == WatchdogParts.None)
+            _parts = WatchdogParts.All;
+        _watchdog.Parts = () => _parts;
         Status = _watchdog.Status;
         _games.Start();
     }
@@ -524,10 +528,82 @@ public sealed class AppEngine
 
     public IReadOnlyList<string> WinwsOutput => _zapret.RecentOutput;
 
-    public void TurnOn()
+    // ---------- Части по отдельности (тумблеры на плитках) ----------
+
+    private volatile WatchdogParts _parts;
+
+    /// <summary>Какие части включены. «Включить всё» — все; тумблер при выключенной программе — только его часть.</summary>
+    public WatchdogParts Parts => _parts;
+
+    public static WatchdogParts PartOf(Service service) => service switch
+    {
+        Service.YouTube or Service.Discord => WatchdogParts.Zapret,
+        Service.Telegram => WatchdogParts.Telegram,
+        _ => WatchdogParts.Vpn,
+    };
+
+    /// <summary>Включён ли сервис: программа включена и его тумблер тоже.</summary>
+    public bool ServiceOn(Service service) => IsOn && (_parts & PartOf(service)) != 0;
+
+    /// <summary>
+    /// Тумблер на плитке. Программа выключена — включаем только эту часть. Включена — добавляем или убираем часть
+    /// на ходу; убрали последнюю — выключаем программу. Выбор запоминается.
+    /// </summary>
+    public async Task SetPartAsync(WatchdogParts part, bool on)
+    {
+        if (!IsOn)
+        {
+            if (on)
+                TurnOn(part);
+            return;
+        }
+        var next = on ? _parts | part : _parts & ~part;
+        if (next == _parts)
+            return;
+        if (next == WatchdogParts.None)
+        {
+            await TurnOffAsync();
+            return;
+        }
+        SaveParts(next);
+        Write($"{PartName(part)}: {(on ? "включено" : "выключено")} тумблером");
+        StatusChanged?.Invoke();
+        if (_cts is { IsCancellationRequested: false } cts)
+        {
+            try
+            {
+                await Task.Run(() => _watchdog.ApplyPartsAsync(cts.Token));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+        StatusChanged?.Invoke();
+    }
+
+    private static string PartName(WatchdogParts part) => part switch
+    {
+        WatchdogParts.Zapret => "YouTube и Discord",
+        WatchdogParts.Telegram => "Telegram",
+        _ => "VPN",
+    };
+
+    private void SaveParts(WatchdogParts parts)
+    {
+        _parts = parts;
+        _settings.Update(s => s.EnabledParts = parts == WatchdogParts.All ? null : (int)parts);
+    }
+
+    /// <summary>
+    /// Включить. <paramref name="parts"/> null — те части, что были включены в прошлый раз (запуск программы);
+    /// «Включить всё» передаёт все.
+    /// </summary>
+    public void TurnOn(WatchdogParts? parts = null)
     {
         if (_run is not null)
             return;
+        if (parts is { } wanted && wanted != WatchdogParts.None)
+            SaveParts(wanted);
         _settings.Update(s => s.Enabled = true);
         Write("Включено");
 
@@ -740,6 +816,10 @@ public sealed class AppEngine
 
         if (service == Service.Ai && s.Vpn.State is VpnState.NoKey or VpnState.BadKey)
             return ServiceLook.NeedsKey;
+
+        // Тумблер этой плитки выключен — сервис выключен, даже если программа работает
+        if (!ServiceOn(service))
+            return service == Service.Ai && !HasVpnCredentials ? ServiceLook.NeedsKey : ServiceLook.Off;
 
         var report = s.LastReport;
         if (report is null || !report.Services.ContainsKey(service))

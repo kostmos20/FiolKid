@@ -33,7 +33,7 @@ public sealed class TrayIcon : IDisposable
             if (_engine.IsOn)
                 await _engine.TurnOffAsync();
             else
-                _engine.TurnOn();
+                _engine.TurnOn(ZapretPro.Core.Health.WatchdogParts.All);
         });
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add(new Forms.ToolStripMenuItem("Открыть", null, (_, _) => open()) { Font = new Font(Forms.Control.DefaultFont, FontStyle.Bold) });

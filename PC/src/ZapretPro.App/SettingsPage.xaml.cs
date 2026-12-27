@@ -553,6 +553,36 @@ public partial class SettingsPage : UserControl
         }
     }
 
+    /// <summary>Разделы, которые меню слева показывает отдельными страницами.</summary>
+    public enum Section { All, Zapret, Telegram, Vpn }
+
+    /// <summary>
+    /// Показать страницу меню: «YouTube и Discord» — альты, «Telegram» — прокси, «VPN» — ключ, подписка и серверы,
+    /// «Настройки» — остальное (оформление, журнал, обновления).
+    /// </summary>
+    public void ShowSection(Section section)
+    {
+        var groups = new (FrameworkElement Panel, Section Section)[]
+        {
+            (KeyPanel, Section.Vpn), (SubscriptionPanel, Section.Vpn), (VpnPanel, Section.Vpn),
+            (StrategyPanel, Section.Zapret), (TelegramPanel, Section.Telegram),
+            (AppearancePanel, Section.All), (LogPanel, Section.All), (UpdatesPanel, Section.All),
+        };
+        foreach (var (panel, own) in groups)
+            panel.Visibility = own == section ? Visibility.Visible : Visibility.Collapsed;
+        JumpBar.Visibility = Visibility.Collapsed;
+        (PageKicker.Text, PageTitle.Text, PageSub.Text) = section switch
+        {
+            Section.Zapret => ("ОБХОД БЕЗ VPN", "YouTube и Discord",
+                "Работают через один обход — альт. Программа подбирает его сама, но можно выбрать и вручную."),
+            Section.Telegram => ("БЕЗ VPN", "Telegram", "Telegram ходит через прокси на этом компьютере — VPN ему не нужен."),
+            Section.Vpn => ("НЕЙРОСЕТИ И ДРУГИЕ САЙТЫ", "VPN", "Ключ Amnezia или ссылка на подписку и выбор сервера."),
+            _ => ("ТВОЙ FIOLKID", "Настройки", "Оформление, запуск, журнал и обновления."),
+        };
+        Scroller.ScrollToTop();
+        Refresh();
+    }
+
     /// <summary>Быстрый переход: прокрутить к разделу (кнопка хранит его в Tag).</summary>
     private void Jump_Click(object sender, RoutedEventArgs e)
     {

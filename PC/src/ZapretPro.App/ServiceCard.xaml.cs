@@ -7,8 +7,8 @@ using System.Windows.Media.Imaging;
 namespace ZapretPro.App;
 
 /// <summary>
-/// Карточка сервиса на главном экране: плитка-картинка, логотип, название, описание, точка с состоянием
-/// и кнопка, если нужна. Когда сервис работает, плитка и логотип загораются его цветом.
+/// Плитка сервиса на главном экране: картинка со снежной шапкой, логотип, название, состояние, тумблер и строка
+/// с альтом или сервером. Когда сервис работает, плитка и логотип загораются его цветом.
 /// </summary>
 public partial class ServiceCard : UserControl
 {
@@ -51,12 +51,6 @@ public partial class ServiceCard : UserControl
         set => TitleText.Text = value;
     }
 
-    public string Description
-    {
-        get => DescriptionText.Text;
-        set => DescriptionText.Text = value;
-    }
-
     /// <summary>Какая плитка у работающего сервиса: youtube, discord, telegram или vpn.</summary>
     public string Plate
     {
@@ -72,9 +66,24 @@ public partial class ServiceCard : UserControl
     /// <summary>Цвет сервиса: логотип и его свечение.</summary>
     public Color Accent { get; set; } = Color.FromRgb(0xEB, 0xD2, 0xAD);
 
-    public event RoutedEventHandler? ActionClick;
+    /// <summary>Переключили тумблер плитки: true — включить сервис.</summary>
+    public event Action<bool>? Toggled;
 
-    public void Show(ServiceLook look, string? action = null)
+    /// <summary>Нажали на строку с альтом или сервером.</summary>
+    public event RoutedEventHandler? ChipClick;
+
+    /// <summary>Строка с альтом или сервером — к ней цепляется выпадающий список.</summary>
+    public FrameworkElement ChipElement => Chip;
+
+    /// <summary>Строка внизу: что выбрано, что справа (скорость, задержка) и стрелка: вниз — список, вправо — страница.</summary>
+    public void SetChip(string text, string side, bool opensPage = false, bool expanded = false)
+    {
+        ChipText.Text = text;
+        ChipSide.Text = side;
+        ChipArrow.Data = Geometry.Parse(opensPage ? "M6 4l4 4-4 4" : expanded ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4");
+    }
+
+    public void Show(ServiceLook look, bool on, string? status = null)
     {
         var (text, color) = look switch
         {
@@ -87,12 +96,9 @@ public partial class ServiceCard : UserControl
             ServiceLook.NeedsKey => ("Нужен ключ", Color.FromRgb(0xD9, 0xC2, 0x8E)),
             _ => ("—", Color.FromRgb(0x92, 0x96, 0xA0)),
         };
-        StatusText.Text = text;
-        Dot.Fill = new SolidColorBrush(color);
+        StatusText.Text = status ?? text;
         StatusText.Foreground = new SolidColorBrush(look is ServiceLook.Off or ServiceLook.AppClosed ? Color.FromRgb(0xC8, 0xC8, 0xD0) : color);
-        ActionText.Text = action;
-        ActionButton.Visibility = action is null ? Visibility.Collapsed : Visibility.Visible;
-        StatusRow.Visibility = action is null ? Visibility.Visible : Visibility.Collapsed;
+        Toggle.IsChecked = on;
 
         if (look == _shown)
             return;
@@ -115,15 +121,17 @@ public partial class ServiceCard : UserControl
         LogoGlow.Opacity = working ? 0.6 : 0.55;
         ServiceLogos.Twinkle(_stars, lit);
 
-        // Пока проверяю — точка мигает
+        // Пока проверяю — состояние мигает
         if (look == ServiceLook.Checking)
-            Dot.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.25, TimeSpan.FromSeconds(0.7))
+            StatusText.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0.35, TimeSpan.FromSeconds(0.7))
             {
                 AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever,
             });
         else
-            Dot.BeginAnimation(OpacityProperty, null);
+            StatusText.BeginAnimation(OpacityProperty, null);
     }
 
-    private void Action_Click(object sender, RoutedEventArgs e) => ActionClick?.Invoke(this, e);
+    private void Toggle_Click(object sender, RoutedEventArgs e) => Toggled?.Invoke(Toggle.IsChecked == true);
+
+    private void Chip_Click(object sender, RoutedEventArgs e) => ChipClick?.Invoke(this, e);
 }

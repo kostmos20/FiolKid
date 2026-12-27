@@ -611,6 +611,35 @@ public sealed class WatchdogTests : IDisposable
     }
 
     [Fact]
+    public async Task Parts_switched_off_by_toggles_are_stopped_and_not_checked()
+    {
+        // Включён только Telegram (тумблер при выключенной программе)
+        var parts = WatchdogParts.Telegram;
+        _watchdog.Parts = () => parts;
+        _zapret.Works("general");
+
+        await _watchdog.StartAsync(default);
+
+        Assert.Empty(_zapret.Started);
+        Assert.True(_telegram.IsRunning);
+        Assert.Equal(ZapretState.Stopped, State);
+
+        // Включили YouTube и Discord на ходу — zapret запускается сразу
+        parts |= WatchdogParts.Zapret;
+        await _watchdog.ApplyPartsAsync(default);
+        Assert.Equal(["general"], _zapret.Started);
+        Assert.Equal(ZapretState.Working, State);
+
+        // Выключили Telegram — прокси останавливается, проверка его не поднимает
+        parts &= ~WatchdogParts.Telegram;
+        await _watchdog.ApplyPartsAsync(default);
+        await _watchdog.CheckAsync(default);
+        Assert.False(_telegram.IsRunning);
+        Assert.True(_zapret.IsRunning);
+        Assert.Equal(1, _telegram.Starts);
+    }
+
+    [Fact]
     public async Task Crashed_telegram_proxy_is_restarted_on_check()
     {
         _zapret.Works("general");

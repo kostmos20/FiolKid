@@ -52,6 +52,12 @@ public sealed class AppSettings
     /// </summary>
     public bool SteamViaZapret { get; set; }
 
+    /// <summary>
+    /// Какие части включены тумблерами на главной (<c>WatchdogParts</c>: 1 — YouTube и Discord, 2 — Telegram,
+    /// 4 — VPN). Null — все.
+    /// </summary>
+    public int? EnabledParts { get; set; }
+
     /// <summary>Игровой режим: пока идёт любая игра, ничего не переключать. По умолчанию выключен.</summary>
     public bool GameMode { get; set; }
 

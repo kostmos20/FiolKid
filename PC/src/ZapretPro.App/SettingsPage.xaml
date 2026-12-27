@@ -128,11 +128,11 @@
 
     <ScrollViewer x:Name="Scroller" VerticalScrollBarVisibility="Auto">
         <StackPanel x:Name="Panels" Margin="24,0,24,20">
-            <TextBlock Text="ТВОЙ FIOLKID" FontSize="10" FontWeight="SemiBold" Foreground="#FFC9B397" Margin="0,0,0,10"/>
-            <TextBlock Text="Настройки" FontSize="30" FontWeight="SemiBold"/>
-            <TextBlock FontSize="12.5" Foreground="#FFC1C0C7" Margin="0,10,0,20" LineHeight="20" TextWrapping="Wrap"
+            <TextBlock x:Name="PageKicker" Text="ТВОЙ FIOLKID" FontSize="10" FontWeight="SemiBold" Foreground="#FFC9B397" Margin="0,0,0,10"/>
+            <TextBlock x:Name="PageTitle" Text="Настройки" FontSize="30" FontWeight="SemiBold"/>
+            <TextBlock x:Name="PageSub" FontSize="12.5" Foreground="#FFC1C0C7" Margin="0,10,0,20" LineHeight="20" TextWrapping="Wrap"
                        Text="Подключение, поведение и немного зимы.&#10;Всё нужное — в одном месте."/>
-            <WrapPanel Margin="0,0,0,12">
+            <WrapPanel x:Name="JumpBar" Margin="0,0,0,12">
                 <Button Style="{StaticResource Jump}" Content="Подключение" Tag="{Binding ElementName=KeyPanel}" Click="Jump_Click"/>
                 <Button Style="{StaticResource Jump}" Content="Способ обхода" Tag="{Binding ElementName=StrategyPanel}" Click="Jump_Click"/>
                 <Button Style="{StaticResource Jump}" Content="Оформление" Tag="{Binding ElementName=AppearancePanel}" Click="Jump_Click"/>
@@ -168,7 +168,7 @@
             </Border>
 
             <!-- 02 Подписка -->
-            <Border Style="{StaticResource Card}">
+            <Border x:Name="SubscriptionPanel" Style="{StaticResource Card}">
                 <StackPanel>
                     <DockPanel Margin="0,0,0,17">
                         <Border Style="{StaticResource IconBox}">
@@ -234,7 +234,7 @@
             </Border>
 
             <!-- 03 VPN -->
-            <Border Style="{StaticResource Card}">
+            <Border x:Name="VpnPanel" Style="{StaticResource Card}">
                 <StackPanel>
                     <DockPanel Margin="0,0,0,17">
                         <Border Style="{StaticResource IconBox}">
@@ -329,7 +329,7 @@
             </Border>
 
             <!-- 05 Telegram -->
-            <Border Style="{StaticResource Card}">
+            <Border x:Name="TelegramPanel" Style="{StaticResource Card}">
                 <StackPanel>
                     <DockPanel Margin="0,0,0,7">
                         <Border Style="{StaticResource IconBox}" Background="#107299BC">
@@ -385,7 +385,7 @@
             </Border>
 
             <!-- 07 Журнал и отчёты -->
-            <Border Style="{StaticResource Card}">
+            <Border x:Name="LogPanel" Style="{StaticResource Card}">
                 <StackPanel>
                     <DockPanel Margin="0,0,0,7">
                         <Border Style="{StaticResource IconBox}">

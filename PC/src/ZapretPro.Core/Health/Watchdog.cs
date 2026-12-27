@@ -4,6 +4,20 @@ using ZapretPro.Core.Zapret;
 
 namespace ZapretPro.Core.Health;
 
+/// <summary>
+/// Части программы, которые человек включает по отдельности (тумблеры на главной). YouTube и Discord открывает
+/// один и тот же zapret, поэтому часть у них общая.
+/// </summary>
+[Flags]
+public enum WatchdogParts
+{
+    None = 0,
+    Zapret = 1,
+    Telegram = 2,
+    Vpn = 4,
+    All = Zapret | Telegram | Vpn,
+}
+
 public enum ZapretState
 {
     Stopped,
@@ -172,6 +186,126 @@ public sealed class Watchdog
     /// <summary>Технические сообщения для отчёта и тестового окна.</summary>
     public event Action<string>? Log;
 
+    /// <summary>Какие части сейчас включены. Выключенную часть сторож останавливает и не проверяет.</summary>
+    public Func<WatchdogParts> Parts { get; set; } = () => WatchdogParts.All;
+
+    // Части, которые уже запущены (дальше их только проверяем), и выключенные (уже остановлены)
+    private WatchdogParts _partsStarted;
+    private WatchdogParts _partsSilenced;
+
+    private bool PartOn(WatchdogParts part) => (Parts() & part) != 0;
+
+    /// <summary>
+    /// Шаг одной части: выключена — остановить (один раз); только что включена — запустить; иначе — проверить.
+    /// </summary>
+    private async Task RunPartAsync(string name, WatchdogParts part, Func<CancellationToken, Task> start,
+        Func<CancellationToken, Task> check, CancellationToken ct)
+    {
+        if (!PartOn(part))
+        {
+            await Guard(name, c => SilencePartAsync(part, c), ct);
+            return;
+        }
+        bool fresh;
+        lock (_sync)
+        {
+            fresh = (_partsStarted & part) == 0;
+            _partsStarted |= part;
+            _partsSilenced &= ~part;
+        }
+        await Guard(name, fresh ? start : check, ct);
+    }
+
+    /// <summary>Тумблер переключили на ходу — сразу запустить или остановить части, не дожидаясь проверки.</summary>
+    public async Task ApplyPartsAsync(CancellationToken ct)
+    {
+        if (!_running)
+            return;
+        await Task.WhenAll(
+            RunPartAsync("Telegram", WatchdogParts.Telegram, StartTelegramAsync, _ => Task.CompletedTask, ct),
+            RunPartAsync("VPN", WatchdogParts.Vpn, RefreshVpnAsync, _ => Task.CompletedTask, ct),
+            RunPartAsync("zapret", WatchdogParts.Zapret, StartZapretAsync, _ => Task.CompletedTask, ct));
+        await VpnSettledAsync();
+        Notify();
+    }
+
+    private async Task SilencePartAsync(WatchdogParts part, CancellationToken ct)
+    {
+        lock (_sync)
+        {
+            if ((_partsSilenced & part) != 0)
+                return;
+            _partsSilenced |= part;
+            _partsStarted &= ~part;
+        }
+        switch (part)
+        {
+            case WatchdogParts.Zapret:
+                await _zapretGate.WaitAsync(ct);
+                try
+                {
+                    _zapret.Stop();
+                    lock (_sync)
+                    {
+                        _current = -1;
+                        _zapretReport = null;
+                        _needsReboot = false;
+                    }
+                    SetZapretFallback([], request: true);
+                    SetState(ZapretState.Stopped);
+                }
+                finally
+                {
+                    _zapretGate.Release();
+                }
+                Write("YouTube и Discord выключены тумблером — zapret остановлен");
+                break;
+            case WatchdogParts.Telegram:
+                await _telegramGate.WaitAsync(ct);
+                try
+                {
+                    _telegram.Stop();
+                    lock (_sync)
+                    {
+                        _telegramReport = null;
+                        _telegramFallbackSince = null;
+                        _telegramFailures = 0;
+                        _telegramNote = null;
+                        _telegramTrial = false;
+                        _telegramRetries = 0;
+                    }
+                }
+                finally
+                {
+                    _telegramGate.Release();
+                }
+                RequestVpn();
+                Write("Telegram выключен тумблером — прокси остановлен");
+                break;
+            case WatchdogParts.Vpn:
+                await _vpnGate.WaitAsync(ct);
+                try
+                {
+                    await _vpn.StopAsync(ct);
+                    lock (_sync)
+                    {
+                        _vpnStatus = _vpn.Status;
+                        _vpnReport = null;
+                        _appliedSets = null;
+                        _vpnFailures = 0;
+                        _vpnRetryAt = DateTimeOffset.MinValue;
+                    }
+                }
+                finally
+                {
+                    _vpnGate.Release();
+                }
+                Write("VPN выключен тумблером");
+                break;
+        }
+        Notify();
+    }
+
     public WatchdogStatus Status
     {
         get
@@ -202,8 +336,8 @@ public sealed class Watchdog
     {
         Begin(ct);
         await Task.WhenAll(
-            LoopAsync("zapret", StartZapretAsync, c => CheckZapretAsync(c, manual: false), ct),
-            LoopAsync("Telegram", StartTelegramAsync, CheckTelegramAsync, ct),
+            LoopAsync("zapret", WatchdogParts.Zapret, StartZapretAsync, c => CheckZapretAsync(c, manual: false), ct),
+            LoopAsync("Telegram", WatchdogParts.Telegram, StartTelegramAsync, CheckTelegramAsync, ct),
             VpnLoopAsync(ct));
     }
 
@@ -214,7 +348,9 @@ public sealed class Watchdog
     public async Task StartAsync(CancellationToken ct)
     {
         Begin(ct);
-        await Task.WhenAll(Guard("Telegram", StartTelegramAsync, ct), Guard("VPN", RefreshVpnAsync, ct), Guard("zapret", StartZapretAsync, ct));
+        await Task.WhenAll(RunPartAsync("Telegram", WatchdogParts.Telegram, StartTelegramAsync, CheckTelegramAsync, ct),
+            RunPartAsync("VPN", WatchdogParts.Vpn, RefreshVpnAsync, RefreshVpnAsync, ct),
+            RunPartAsync("zapret", WatchdogParts.Zapret, StartZapretAsync, c => CheckZapretAsync(c, manual: false), ct));
         await VpnSettledAsync();
     }
 
@@ -226,8 +362,9 @@ public sealed class Watchdog
     {
         if (!_running)
             return;
-        await Task.WhenAll(Guard("Telegram", CheckTelegramAsync, ct), Guard("VPN", RefreshVpnAsync, ct),
-            Guard("zapret", c => CheckZapretAsync(c, manual), ct));
+        await Task.WhenAll(RunPartAsync("Telegram", WatchdogParts.Telegram, StartTelegramAsync, CheckTelegramAsync, ct),
+            RunPartAsync("VPN", WatchdogParts.Vpn, RefreshVpnAsync, RefreshVpnAsync, ct),
+            RunPartAsync("zapret", WatchdogParts.Zapret, StartZapretAsync, c => CheckZapretAsync(c, manual), ct));
         await VpnSettledAsync();
     }
 
@@ -285,21 +422,27 @@ public sealed class Watchdog
         _life.Dispose();
         _life = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _running = true;
+        lock (_sync)
+        {
+            _partsStarted = WatchdogParts.None;
+            _partsSilenced = WatchdogParts.None;
+        }
     }
 
-    private async Task LoopAsync(string part, Func<CancellationToken, Task> start, Func<CancellationToken, Task> check, CancellationToken ct)
+    private async Task LoopAsync(string name, WatchdogParts part, Func<CancellationToken, Task> start, Func<CancellationToken, Task> check,
+        CancellationToken ct)
     {
-        await Guard(part, start, ct);
+        await RunPartAsync(name, part, start, check, ct);
         while (!ct.IsCancellationRequested)
         {
             await Task.Delay(_options.CheckInterval, _time, ct);
-            await Guard(part, check, ct);
+            await RunPartAsync(name, part, start, check, ct);
         }
     }
 
     private async Task VpnLoopAsync(CancellationToken ct)
     {
-        await Guard("VPN", RefreshVpnAsync, ct);
+        await RunPartAsync("VPN", WatchdogParts.Vpn, RefreshVpnAsync, RefreshVpnAsync, ct);
         while (!ct.IsCancellationRequested)
         {
             // VPN не работает — следующая попытка по нарастающей паузе, а не через обычные 2,5 минуты
@@ -311,7 +454,7 @@ public sealed class Watchdog
             if (untilRetry > TimeSpan.Zero && untilRetry < wait)
                 wait = untilRetry;
             await Task.Delay(wait, _time, ct);
-            await Guard("VPN", RefreshVpnAsync, ct);
+            await RunPartAsync("VPN", WatchdogParts.Vpn, RefreshVpnAsync, RefreshVpnAsync, ct);
         }
     }
 
@@ -1234,7 +1377,7 @@ public sealed class Watchdog
         await _vpnGate.WaitAsync(ct);
         try
         {
-            if (!_running)
+            if (!_running || !PartOn(WatchdogParts.Vpn))
                 return;
             DateTimeOffset retryAt;
             lock (_sync)
@@ -1284,7 +1427,7 @@ public sealed class Watchdog
                     HashSet<RouteSet> sets;
                     lock (_sync)
                     {
-                        if (!_vpnDirty || !_running)
+                        if (!_vpnDirty || !_running || !PartOn(WatchdogParts.Vpn))
                         {
                             _vpnDraining = false;
                             return;
@@ -1443,8 +1586,10 @@ public sealed class Watchdog
             }
         }
 
-        Take(_zapretReport, ZapretServices.Except(_zapretFallback));
-        Take(_vpnReport, [Service.Ai, .. ZapretServices.Where(_zapretFallback.Contains)]);
+        // VPN выключен тумблером — запасного канала нет, YouTube и Discord показываем по проверке zapret
+        var viaVpn = PartOn(WatchdogParts.Vpn) ? _zapretFallback : [];
+        Take(_zapretReport, ZapretServices.Except(viaVpn));
+        Take(_vpnReport, [Service.Ai, .. ZapretServices.Where(viaVpn.Contains)]);
         Take(_telegramReport, [Service.Telegram]);
 
         return new HealthReport(services, _zapretReport?.InternetOk ?? _internetOk)
