@@ -31,7 +31,9 @@ public static class Autostart
                 <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
                 <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
                 <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-                <Priority>7</Priority>
+                <!-- 4 — обычный. Было 7 (ниже обычного): его наследовали winws, sing-box и прокси Telegram — в играх
+                     голос Discord и YouTube лагали -->
+                <Priority>4</Priority>
               </Settings>
               <Actions Context="Author"><Exec><Command>{SecurityElement.Escape(exePath)}</Command><Arguments>--tray</Arguments></Exec></Actions>
             </Task>
@@ -57,7 +59,7 @@ public static class Autostart
 
     private static (int Code, string Output) Run(string args)
     {
-        using var process = Process.Start(new ProcessStartInfo("schtasks.exe", args)
+        using var process = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), args)
         {
             UseShellExecute = false,
             CreateNoWindow = true,

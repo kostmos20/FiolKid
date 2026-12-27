@@ -81,9 +81,18 @@ public static class DirectNet
     private static readonly TimeSpan KnownLifetime = TimeSpan.FromDays(1);
 
     internal static async Task<IReadOnlyList<IPAddress>> ResolveAsync(string host, IReadOnlyList<IPEndPoint> dns, CancellationToken ct,
-        Func<string, CancellationToken, Task<IReadOnlyList<IPAddress>>> system)
+        Func<string, CancellationToken, Task<IReadOnlyList<IPAddress>>> system,
+        Func<string, CancellationToken, Task<IReadOnlyList<IPAddress>>>? honest = null)
     {
         var addresses = await AskProviderAsync(host, dns, ct);
+        if (addresses.Count == 0 && dns.Count > 0 && !ct.IsCancellationRequested)
+        {
+            // Провайдер не дал адрес — спрашиваем честные DNS по TCP. Дали — значит, провайдер подменяет ответы:
+            // браузер через DNS Windows этот сайт не откроет, даже если альт работает
+            addresses = await (honest ?? AskHonestAsync)(host, ct);
+            if (addresses.Count > 0)
+                NoteSpoof(host);
+        }
         if (addresses.Count == 0)
             addresses = (await system(host, ct)).Where(IsUsable).ToList();
         if (addresses.Count > 0)
@@ -134,13 +143,46 @@ public static class DirectNet
             if (addresses.Count > 0 || ct.IsCancellationRequested)
                 return addresses;
             var tcp = await SmartDns.AskTcpAsync(query, server, ct);
-            return tcp is null ? [] : DnsMessage.ReadARecords(tcp).Where(IsUsable).ToList();
+            addresses = tcp is null ? [] : DnsMessage.ReadARecords(tcp).Where(IsUsable).ToList();
+            // По UDP «нет», по TCP тот же сервер дал адрес — UDP перехватили по дороге
+            if (addresses.Count > 0 && answer is not null)
+                NoteSpoof(host);
+            return addresses;
         }
         catch (Exception e) when (e is SocketException or IOException or OperationCanceledException)
         {
             return [];
         }
     }
+
+    private static async Task<IReadOnlyList<IPAddress>> AskHonestAsync(string host, CancellationToken ct)
+    {
+        try
+        {
+            var query = DnsMessage.Query(host, 1, (ushort)Random.Shared.Next(1, ushort.MaxValue));
+            var answer = await SmartDns.ForwardTcpAsync(query, SmartDns.HonestTcpUpstreams, ct);
+            return answer is null ? [] : DnsMessage.ReadARecords(answer).Where(IsUsable).ToList();
+        }
+        catch (Exception e) when (e is SocketException or IOException or OperationCanceledException
+                                      or IndexOutOfRangeException or ArgumentOutOfRangeException)
+        {
+            return [];
+        }
+    }
+
+    // Когда и о каком сайте провайдер последний раз соврал. Сбрасывается, только если подмена давно не повторялась
+    private static (string Host, DateTime At)? _lastSpoof;
+
+    private static void NoteSpoof(string host) => _lastSpoof = (host, DateTime.UtcNow);
+
+    /// <summary>
+    /// Провайдер недавно подменил ответ DNS: обычный запрос дал «нет адреса», а честный DNS — адрес.
+    /// Null — не было. Это видит наша проверка; браузер через DNS Windows получил бы подделку.
+    /// </summary>
+    public static string? SpoofedHost(TimeSpan within) =>
+        _lastSpoof is { } s && DateTime.UtcNow - s.At < within ? s.Host : null;
+
+    internal static void ForgetSpoof() => _lastSpoof = null;
 
     private static async Task<IReadOnlyList<IPAddress>> SystemResolveAsync(string host, CancellationToken ct)
     {

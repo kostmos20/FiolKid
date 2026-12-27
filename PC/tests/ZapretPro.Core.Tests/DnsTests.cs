@@ -141,7 +141,11 @@ public sealed class DnsTests
                 return Task.CompletedTask;
             },
             TunnelUp = () => tunnelUp,
+            // Настоящие 9.9.9.9 и DoH в тестах не спрашиваем: «честные DNS ничего не дали»
+            AskHonest = NoHonest,
         };
+
+    private static Task<(byte[]?, string)> NoHonest(byte[] query, CancellationToken ct) => Task.FromResult<(byte[]?, string)>((null, ""));
 
     [Fact]
     public async Task Ordinary_sites_go_to_the_previous_dns_untouched()
@@ -677,6 +681,86 @@ public sealed class DnsTests
         await using (var up = Dns(provider, secure, resolved))
             Assert.Empty(DnsMessage.ReadARecords(await up.HandleAsync(Query("nas.local", 1), default)));
         Assert.Empty(secure.Asked);
+    }
+
+    [Theory]
+    [InlineData("nxdomain")]
+    [InlineData("empty")]
+    [InlineData("stub")]
+    public async Task Without_vpn_a_spoofed_answer_is_replaced_by_an_honest_dns(string spoof)
+    {
+        // Декабрь 2026: провайдер перехватывает UDP-запросы про YouTube и отвечает «такого сайта нет»
+        using var provider = new FakeUpstream("", q => spoof switch
+        {
+            "nxdomain" => NotFound(q),
+            "empty" => Answer(q),
+            _ => Answer(q, "0.0.0.0"),
+        });
+        using var secure = new FakeUpstream("1.2.3.4");
+        var honestAsked = new List<string>();
+        await using var dns = Dns(provider, secure, [], tunnelUp: false);
+        dns.AskHonest = (q, ct) =>
+        {
+            DnsMessage.TryReadQuestion(q, out var name, out _, out _);
+            honestAsked.Add(name);
+            return Task.FromResult<(byte[]?, string)>((Answer(DnsMessage.WithId(q, 0), "142.250.74.110"), "9.9.9.9/8.8.8.8 по TCP"));
+        };
+
+        var answer = await dns.HandleAsync(Query("www.youtube.com", 1, 0x4321), default);
+
+        Assert.Equal(0x4321, DnsMessage.Id(answer));
+        Assert.Equal([IPAddress.Parse("142.250.74.110")], DnsMessage.ReadARecords(answer));
+        Assert.Equal(["www.youtube.com"], honestAsked);
+        Assert.NotNull(dns.LastProviderMiss);
+        Assert.Contains("9.9.9.9", dns.Recent[^1]);
+        Assert.Empty(secure.Asked); // VPN не нужен
+    }
+
+    [Fact]
+    public async Task Firefox_canary_gets_no_such_name_so_firefox_turns_its_doh_off()
+    {
+        using var provider = new FakeUpstream("1.2.3.4");
+        using var secure = new FakeUpstream("1.2.3.4");
+        await using var dns = Dns(provider, secure, []);
+
+        var answer = await dns.HandleAsync(Query("use-application-dns.net", 1), default);
+
+        Assert.Equal(3, answer[3] & 0x0F);
+        Assert.Empty(provider.Asked);
+    }
+
+    [Fact]
+    public async Task A_name_honest_dns_also_does_not_know_is_not_asked_again_and_again()
+    {
+        using var provider = new FakeUpstream("", NotFound);
+        using var secure = new FakeUpstream("1.2.3.4");
+        var honestAsked = 0;
+        await using var dns = Dns(provider, secure, [], tunnelUp: false);
+        dns.AskHonest = (q, _) =>
+        {
+            Interlocked.Increment(ref honestAsked);
+            return Task.FromResult<(byte[]?, string)>((NotFound(q), ""));
+        };
+
+        for (var i = 0; i < 3; i++)
+            Assert.Empty(DnsMessage.ReadARecords(await dns.HandleAsync(Query("opechatka-sajta.ru", 1), default)));
+
+        Assert.Equal(1, honestAsked);
+        Assert.Null(dns.LastProviderMiss);
+    }
+
+    [Fact]
+    public async Task Honest_dns_comes_before_the_tunnel_and_the_tunnel_is_the_last_resort()
+    {
+        using var provider = new FakeUpstream("", NotFound);
+        using var secure = new FakeUpstream("142.250.74.110");
+        await using var dns = Dns(provider, secure, []);
+
+        // Честные DNS ничего не дали — спрашиваем через VPN
+        var answer = await dns.HandleAsync(Query("www.youtube.com", 1), default);
+
+        Assert.Equal([IPAddress.Parse("142.250.74.110")], DnsMessage.ReadARecords(answer));
+        Assert.Contains("DNS через VPN", dns.Recent[^1]);
     }
 
     [Fact]

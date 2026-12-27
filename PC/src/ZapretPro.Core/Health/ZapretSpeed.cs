@@ -85,22 +85,26 @@ public static class ZapretSpeed
         handler.AutomaticDecompression = DecompressionMethods.All;
         using var http = new HttpClient(handler) { Timeout = timeout };
         http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+        // Весь запрос вместе с загрузкой: после заголовков Timeout у HttpClient уже не действует, и повисшее
+        // посреди загрузки соединение держало бы подбор альта вечно
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(download ? timeout * 3 : timeout);
         var sw = Stopwatch.StartNew();
         try
         {
-            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, limit.Token);
             if (download)
             {
-                await using var body = await response.Content.ReadAsStreamAsync(ct);
+                await using var body = await response.Content.ReadAsStreamAsync(limit.Token);
                 var buffer = new byte[64 * 1024];
                 var total = 0;
                 int read;
-                while (total < MaxBytes && (read = await body.ReadAsync(buffer, ct)) > 0)
+                while (total < MaxBytes && (read = await body.ReadAsync(buffer, limit.Token)) > 0)
                     total += read;
             }
             return sw.Elapsed.TotalMilliseconds;
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException && !ct.IsCancellationRequested)
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or IOException && !ct.IsCancellationRequested)
         {
             return null;
         }

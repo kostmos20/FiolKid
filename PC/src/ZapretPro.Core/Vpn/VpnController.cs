@@ -262,7 +262,7 @@ public sealed class VpnController : IVpn, Games.IGameRoutes
         {
             _router ??= _routerFactory();
             // Пока работает наш DNS, домены заранее не резолвим — их адреса придут на лету
-            routes = await _router.ComputeAsync(sets, plan.EndpointHosts, ct, resolveDomains: _dns is not { Active: true });
+            routes = await _router.ComputeAsync(sets, plan.EndpointHosts, ct, resolveDomains: !DnsForVpn);
         }
         catch (InvalidDataException e)
         {
@@ -283,7 +283,7 @@ public sealed class VpnController : IVpn, Games.IGameRoutes
             health = await WaitForHandshakeAsync(profile.Tunnel, ct);
 
         var count = _routes.Installed.Count;
-        var smart = _dns is { Active: true };
+        var smart = DnsForVpn;
         if (health == TunnelHealth.Connected)
         {
             _cooldown.Remove(profile);
@@ -443,10 +443,10 @@ public sealed class VpnController : IVpn, Games.IGameRoutes
     /// <summary>Домены игр поменялись — наш DNS сразу начинает вести их в туннель.</summary>
     private void RebuildClassifier()
     {
-        if (_dns is not { Active: true } || _router is null || _activeSets.Count == 0)
+        if (!DnsForVpn || _router is null || _activeSets.Count == 0)
             return;
         var sets = new HashSet<RouteSet>(_activeSets);
-        _dns.UpdateClassifier(BuildClassifier(sets));
+        _dns!.UpdateClassifier(BuildClassifier(sets));
         _matcherFor = sets;
     }
 
@@ -533,12 +533,12 @@ public sealed class VpnController : IVpn, Games.IGameRoutes
         if (_dns is null || _router is null)
             return;
 
-        if (_matcherFor is null || !_matcherFor.SetEquals(sets) || !_dns.Active)
+        if (_matcherFor is null || !_matcherFor.SetEquals(sets) || !DnsForVpn)
         {
             Func<string, RouteSet?> classify = BuildClassifier(sets);
             _matcherFor = sets;
 
-            if (_dns.Active)
+            if (DnsForVpn)
             {
                 _dns.UpdateClassifier(classify);
                 return;
@@ -599,15 +599,21 @@ public sealed class VpnController : IVpn, Games.IGameRoutes
 
     public async Task StopAsync(CancellationToken ct)
     {
-        await StopAllAsync(ct);
+        await StopAllAsync(ct, keepStandaloneDns: false);
         Status = Status with { State = HasKey ? VpnState.Stopped : VpnState.NoKey, RouteCount = 0, SmartDns = false };
     }
 
-    /// <summary>Сначала вернуть DNS Windows, потом снять туннель — чтобы ни секунды не остаться без DNS.</summary>
-    private async Task StopAllAsync(CancellationToken ct)
+    /// <summary>Свой DNS работает и ведёт сайты в VPN (а не включён без VPN — от подмены провайдером).</summary>
+    private bool DnsForVpn => _dns is { Active: true, Standalone: false };
+
+    /// <summary>
+    /// Сначала вернуть DNS Windows, потом снять туннель — чтобы ни секунды не остаться без DNS. Свой DNS,
+    /// включённый без VPN (от подмены провайдером), не трогаем, пока программу не выключили.
+    /// </summary>
+    private async Task StopAllAsync(CancellationToken ct, bool keepStandaloneDns = true)
     {
         // Не только когда Active: свой DNS мог остаться висеть после того, как сторож вернул DNS Windows
-        if (_dns is not null)
+        if (_dns is not null && !(keepStandaloneDns && _dns.Standalone))
             await _dns.StopAsync();
         _matcherFor = null;
         await StopTunnelAsync(ct);

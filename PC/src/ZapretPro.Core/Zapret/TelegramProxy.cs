@@ -28,8 +28,14 @@ public sealed class TelegramProxy : ITelegramProxy
 
     private const string ExeName = "TgWsProxy_windows.exe";
 
-    // Распаковка PyInstaller-exe при старте занимает несколько секунд
-    private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(20);
+    // Распаковка PyInstaller-exe (21 МБ) при старте занимает несколько секунд, а на слабом компьютере с
+    // антивирусом, который проверяет каждый распакованный файл, — и минуту. Раньше ждали 20 с и убивали
+    // прокси, который вот-вот запустился бы, — и так по кругу
+    private static readonly TimeSpan StartupTimeout = TimeSpan.FromSeconds(60);
+
+    // Своя временная папка для распаковки: PyInstaller оставляет после каждой остановки _MEI* по 20 МБ,
+    // за месяцы — гигабайты. Свои мы чистим, чужие (других программ) в общей TEMP не трогаем
+    private static readonly string TempDir = Path.Combine(Path.GetTempPath(), "FiolKid-tg");
 
     private readonly string _dir;
     private readonly string _secret;
@@ -52,7 +58,34 @@ public sealed class TelegramProxy : ITelegramProxy
     /// <summary>Ссылка, по которой Telegram Desktop добавляет прокси. Префикс dd — как у самого tg-ws-proxy.</summary>
     public string ProxyLink => $"tg://proxy?server={Host}&port={Port}&secret=dd{_secret}";
 
-    public bool IsRunning => _process is { HasExited: false };
+    // Процесс жив, но порт так и не открыл за столько — завис: считаем не работающим, сторож перезапустит
+    private static readonly TimeSpan HangLimit = TimeSpan.FromMinutes(3);
+    private DateTime _startedAt;
+    private bool _portSeen;
+
+    public bool IsRunning
+    {
+        get
+        {
+            if (_process is not { HasExited: false })
+                return false;
+            if (_portSeen || DateTime.UtcNow - _startedAt < HangLimit)
+                return true;
+            return _portSeen = IsListening();
+        }
+    }
+
+    private static bool IsListening()
+    {
+        try
+        {
+            return System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(e => e.Port == Port);
+        }
+        catch (System.Net.NetworkInformation.NetworkInformationException)
+        {
+            return true;
+        }
+    }
 
     public string? LastError { get; private set; }
 
@@ -69,6 +102,7 @@ public sealed class TelegramProxy : ITelegramProxy
         }
 
         KillOurStrayCopies(exe);
+        CleanTemp();
         if (await IsPortOpenAsync(ct))
         {
             LastError = $"Порт {Port} уже занят другой программой — скорее всего, отдельно запущенным TgWsProxy. Закрой её.";
@@ -88,6 +122,16 @@ public sealed class TelegramProxy : ITelegramProxy
         };
         try
         {
+            Directory.CreateDirectory(TempDir);
+            process.StartInfo.Environment["TEMP"] = TempDir;
+            process.StartInfo.Environment["TMP"] = TempDir;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Не вышло — пусть распаковывается в обычную TEMP
+        }
+        try
+        {
             process.Start();
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -97,6 +141,8 @@ public sealed class TelegramProxy : ITelegramProxy
             return false;
         }
         _process = process;
+        _startedAt = DateTime.UtcNow;
+        _portSeen = false;
 
         var deadline = DateTime.UtcNow + StartupTimeout;
         while (DateTime.UtcNow < deadline)
@@ -109,13 +155,39 @@ public sealed class TelegramProxy : ITelegramProxy
                 return false;
             }
             if (await IsPortOpenAsync(ct))
-                return true;
+                return _portSeen = true;
             await Task.Delay(500, ct);
         }
 
-        LastError = $"Прокси Telegram не открыл порт {Port} за {StartupTimeout.TotalSeconds:0} с.";
-        Stop();
+        // Процесс жив — значит, ещё распаковывается (антивирус проверяет файлы). Не убиваем: перезапуск начал
+        // бы всё сначала. Следующая проверка увидит порт, когда он откроется
+        LastError = $"Прокси Telegram не открыл порт {Port} за {StartupTimeout.TotalSeconds:0} с — похоже, его медленно " +
+                    "проверяет антивирус. Жду дальше; если так будет постоянно, добавь папку FiolKid в исключения антивируса.";
         return false;
+    }
+
+    /// <summary>Остатки распаковки от прошлых запусков (прокси уже остановлен — папки никто не держит).</summary>
+    private static void CleanTemp()
+    {
+        try
+        {
+            if (!Directory.Exists(TempDir))
+                return;
+            foreach (var dir in Directory.EnumerateDirectories(TempDir, "_MEI*"))
+            {
+                try
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // Держит другой работающий экземпляр — в следующий раз
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     public void Stop()

@@ -39,7 +39,7 @@ public sealed class ZapretFilesTests : IDisposable
     }
 
     [Fact]
-    public void Zapret2_strategies_come_after_old_ones_and_youtube_ws_is_last()
+    public void Zapret2_strategies_come_after_old_ones_and_youtube_ws_modes_are_last()
     {
         var strategies = StrategyFile.Load(StrategiesPath).Strategies;
 
@@ -48,8 +48,14 @@ public sealed class ZapretFilesTests : IDisposable
         Assert.True(firstV2 > 0);
         Assert.All(strategies.Skip(firstV2), s => Assert.True(s.IsWinws2, s.Id));
         Assert.Contains(strategies, s => s.Id == "2.0 ALT9");
-        // «YouTube WS» медленные — последний шанс перед VPN
-        Assert.Equal(["2.0 YouTube WS", "2.0 YouTube WS2"], strategies.TakeLast(2).Select(s => s.Id));
+        // В 2.0.0 «YouTube WS» — режим поверх альтов: по умолчанию (ws-disorder) он во всех альтах 2.0,
+        // другие режимы — только у general и в самом конце
+        Assert.DoesNotContain(strategies, s => s.Id.Contains("YouTube WS2"));
+        Assert.All(strategies.Where(s => s.IsWinws2).SkipLast(1), s => Assert.Contains("--name=GooglevideoWS", s.Args));
+        Assert.Equal(["2.0 general (YouTube ws-fake)", "2.0 general (YouTube ws-disorder2)", "2.0 general (без YouTube WS)"],
+            strategies.TakeLast(3).Select(s => s.Id));
+        Assert.DoesNotContain("GooglevideoWS", strategies[^1].Args);
+        Assert.Contains("wssize-retry.lua", strategies.Single(s => s.Id == "2.0 ALT9").Args);
     }
 
     [Fact]

@@ -385,6 +385,70 @@ public sealed class SubscriptionTests : IDisposable
         Assert.Equal(2, fetches);
     }
 
+    /// <summary>
+    /// Отчёт с чужого ПК 04.12: сервер выбран руками и умер — VPN лежал весь день, хотя живые серверы были.
+    /// Теперь временно идём через живые и возвращаемся на выбранный, когда он оживёт; выбор человека не меняется.
+    /// </summary>
+    [Fact]
+    public async Task Dead_manual_server_is_replaced_by_live_ones_until_it_comes_back()
+    {
+        var time = new FakeTime();
+        var store = new SubscriptionStore(_dir);
+        store.SaveSource("https://sub.example.com/token");
+        store.SaveCache(new CachedSubscription(Base64Body(), new Dictionary<string, string>(), time.Now));
+        var servers = SubscriptionParser.Parse(Base64Body()).Servers;
+        var manual = servers[0];
+        var spare = servers[2];
+        var settings = new SettingsStore(Path.Combine(_dir, "settings.json"));
+        settings.Update(s =>
+        {
+            s.ServerAutoSelect = false;
+            s.ManualServerKey = manual.Key;
+            s.ServerBenchmarkAt = time.Now;
+            s.ServerBenchmark =
+            [
+                new(manual.Key, manual.Name, "vless", null, null, null, "не подключается"),
+                new(spare.Key, spare.Name, "hysteria2", 120, 50, "FI", null),
+            ];
+        });
+        var manualWorks = false;
+        var measured = 0;
+        var profile = new SubscriptionProfile(store, new SubscriptionClient(), new NullTunnel(), time, settings)
+        {
+            RunBenchmark = (list, _) =>
+            {
+                measured++;
+                Assert.Equal([manual.Key], list.Select(s => s.Key));
+                return Task.FromResult<IReadOnlyList<ServerScore>>(
+                    [new(manual.Key, manual.Name, "vless", manualWorks ? 80 : null, null, null, null)]);
+            },
+        };
+
+        await profile.PrepareAsync(default);
+        Assert.Equal([spare.Name], profile.ChosenNames);
+        Assert.True(profile.ManualServerDown);
+
+        // Рано проверять снова — без замера
+        time.Now += TimeSpan.FromMinutes(1);
+        await profile.PrepareAsync(default);
+        Assert.Equal(0, measured);
+
+        // Проверили — всё ещё мёртв
+        time.Now += SubscriptionProfile.ManualRecheck;
+        await profile.PrepareAsync(default);
+        Assert.Equal(1, measured);
+        Assert.Equal([spare.Name], profile.ChosenNames);
+
+        // Ожил — обратно на выбранный
+        manualWorks = true;
+        time.Now += SubscriptionProfile.ManualRecheck;
+        await profile.PrepareAsync(default);
+        Assert.Equal([manual.Name], profile.ChosenNames);
+        Assert.False(profile.ManualServerDown);
+        Assert.Equal(manual.Key, settings.Load().ManualServerKey);
+        Assert.False(settings.Load().ServerAutoSelect);
+    }
+
     [Fact]
     public async Task Expired_subscription_is_reported()
     {

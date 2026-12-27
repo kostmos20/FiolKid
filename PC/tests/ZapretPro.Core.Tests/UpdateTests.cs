@@ -67,6 +67,30 @@ public sealed class UpdateTests : IDisposable
     }
 
     [Fact]
+    public async Task Release_is_found_by_direct_link_when_github_api_refuses()
+    {
+        // За мобильным CGNAT api.github.com отвечает 403 (лимит 60 запросов в час на IP)
+        var release = MakeRelease("0.9.1");
+        release.Latest = null;
+        var updater = new Updater(new HttpClient(release), PublicKey, Path.Combine(_dir, "work"), "https://api.test/latest",
+            directBase: "https://dl.test/");
+
+        var update = await updater.CheckAsync(new Version(0, 9, 0), default);
+
+        Assert.NotNull(update);
+        Assert.Equal("https://dl.test/FiolKid.zip", update.ZipUrl.ToString());
+        Assert.True(File.Exists(Path.Combine(await updater.DownloadAsync(update, null, default), "FiolKid.exe")));
+
+        // Чужая подпись по прямой ссылке — так же отказ
+        using var stranger = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var forged = MakeRelease("0.9.2", signWith: stranger);
+        forged.Latest = null;
+        var refused = new Updater(new HttpClient(forged), PublicKey, Path.Combine(_dir, "work2"), "https://api.test/latest",
+            directBase: "https://dl.test/");
+        await Assert.ThrowsAsync<UpdateException>(() => refused.CheckAsync(new Version(0, 9, 0), default));
+    }
+
+    [Fact]
     public async Task Release_signed_by_someone_else_is_refused()
     {
         using var stranger = ECDsa.Create(ECCurve.NamedCurves.nistP256);

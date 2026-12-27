@@ -20,6 +20,12 @@ public interface IDnsHijack
     /// <summary>Последние сайты, отправленные в VPN, — для отчёта.</summary>
     IReadOnlyList<string> Recent { get; }
 
+    /// <summary>
+    /// Свой DNS включён без VPN — только чтобы не верить подменённым ответам провайдера. Для VPN такой DNS
+    /// не годится: его надо запустить заново, уже с маршрутами в туннель.
+    /// </summary>
+    bool Standalone => false;
+
     /// <summary>Запросы через туннель часто теряются — VPN работает с перебоями.</summary>
     bool Unstable { get; }
 
@@ -112,6 +118,33 @@ public sealed class DnsHijack : IDnsHijack
 
     public string? LastError { get; private set; }
 
+    public bool Standalone { get; private set; }
+
+    /// <summary>Когда провайдер последний раз подменил ответ, а наш DNS взял настоящий. Null — не было.</summary>
+    public DateTime? LastProviderMiss => _dns?.LastProviderMiss;
+
+    /// <summary>
+    /// Свой DNS без VPN: провайдер подменяет ответы, а VPN нет или он лежит. DNS адаптеров переключается на наш
+    /// (запасной способ — со всеми страховками возврата: файл с прежними DNS, сторож, задача планировщика).
+    /// Все вопросы идут прежнему DNS, а на «нет адреса» наш переспрашивает честные DNS. Уже работает — ничего не делает.
+    /// </summary>
+    public async Task<bool> StartStandaloneAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (Active)
+                return true;
+            if (_dns is not null)
+                await ShutdownAsync();
+            return await StartCoreAsync(_ => null, (_, _) => Task.CompletedTask, () => false, standalone: true);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>
     /// Программа упала, не вернув DNS, — вернуть при следующем запуске, первым делом. Заодно чинит DNS,
     /// застрявший на адресе программы без файла с прежними настройками (так бывало до 0.9.12).
@@ -134,6 +167,12 @@ public sealed class DnsHijack : IDnsHijack
         await _gate.WaitAsync();
         try
         {
+            if (Standalone && _dns is not null)
+            {
+                // Свой DNS работал без VPN — теперь VPN поднялся: запускаем заново, с маршрутами в туннель
+                Log?.Invoke("DNS: VPN подключился — перевожу свой DNS из режима «без VPN» на VPN");
+                await ShutdownAsync();
+            }
             return await StartCoreAsync(classify, onResolved, tunnelUp);
         }
         finally
@@ -143,7 +182,7 @@ public sealed class DnsHijack : IDnsHijack
     }
 
     private async Task<bool> StartCoreAsync(Func<string, RouteSet?> classify, Func<IReadOnlyList<IPAddress>, RouteSet, Task> onResolved,
-        Func<bool> tunnelUp)
+        Func<bool> tunnelUp, bool standalone = false)
     {
         if (Active)
             return true;
@@ -176,7 +215,8 @@ public sealed class DnsHijack : IDnsHijack
             return false;
         }
 
-        var tunnelProblem = await TryTunnelModeAsync(dns);
+        // Без VPN основной способ невозможен: адаптера VPN нет или он не работает
+        var tunnelProblem = standalone ? "VPN не работает" : await TryTunnelModeAsync(dns);
         if (tunnelProblem is null)
         {
             _dns = dns;
@@ -186,7 +226,9 @@ public sealed class DnsHijack : IDnsHijack
                         "DNS Wi-Fi и сетевой карты не трогаю");
             return true;
         }
-        Log?.Invoke($"DNS: основной способ не подошёл ({tunnelProblem}) — переключаю DNS адаптеров, как раньше");
+        Log?.Invoke(standalone
+            ? "DNS: провайдер подменяет ответы, а VPN нет — переключаю DNS адаптеров на свой. Настоящие адреса беру у 9.9.9.9 и 8.8.8.8 по TCP"
+            : $"DNS: основной способ не подошёл ({tunnelProblem}) — переключаю DNS адаптеров, как раньше");
 
         try
         {
@@ -202,6 +244,7 @@ public sealed class DnsHijack : IDnsHijack
 
         _dns = dns;
         _mode = Mode.Adapters;
+        Standalone = standalone;
         return true;
     }
 
@@ -329,6 +372,7 @@ public sealed class DnsHijack : IDnsHijack
         var dns = _dns;
         _dns = null;
         _mode = Mode.None;
+        Standalone = false;
         _watch?.Dispose();
         _watch = null;
         try

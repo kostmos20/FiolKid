@@ -451,12 +451,119 @@ public sealed class WatchdogTests : IDisposable
         await _watchdog.StartAsync(default);
 
         Assert.Equal(ZapretState.NoInternet, State);
-        Assert.Equal(["general"], _zapret.Started);
+        // Проверили без winws (вдруг интернет ломает сам альт) и запустили его обратно
+        Assert.Equal(["general", "general"], _zapret.Started);
+        Assert.Equal("general", _zapret.Current);
 
         _zapret.Started.Clear();
         await _watchdog.CheckAsync(default);
         await _watchdog.CheckAsync(default);
         Assert.Empty(_zapret.Started);
+    }
+
+    [Fact]
+    public async Task Removed_youtube_ws_alt_is_moved_to_2_0_general_without_error()
+    {
+        var zapret = new FakeZapret("general", "2.0 general", "2.0 ALT");
+        zapret.Works("2.0 general");
+        _settings.Update(s =>
+        {
+            s.StrategyMode = StrategyModes.Manual;
+            s.ManualStrategyId = "2.0 YouTube WS";
+            s.LastStrategyId = "2.0 YouTube WS2";
+        });
+        var watchdog = new Watchdog(zapret, _telegram, _vpn, new FakeProbe(zapret, _telegram, _vpn), _settings,
+            new WatchdogOptions { WarmUp = TimeSpan.Zero, MinSwitchInterval = TimeSpan.Zero }, _time);
+
+        await watchdog.StartAsync(default);
+
+        Assert.Equal(["2.0 general"], zapret.Started);
+        Assert.Equal(ZapretState.Working, watchdog.Status.State);
+        Assert.Equal("2.0 general", _settings.Load().ManualStrategyId);
+        Assert.Equal("2.0 general", _settings.Load().LastStrategyId);
+    }
+
+    [Fact]
+    public async Task Alt_that_breaks_all_internet_is_skipped()
+    {
+        _zapret.Works("ALT", "ALT2");
+        _probe.BreaksInternet.Add("ALT");
+
+        await _watchdog.StartAsync(default);
+
+        Assert.Equal(ZapretState.Working, State);
+        Assert.Equal("ALT2", _zapret.Current);
+    }
+
+    [Fact]
+    public async Task Working_alt_that_starts_breaking_internet_is_replaced()
+    {
+        _zapret.Works("general", "ALT");
+        await _watchdog.StartAsync(default);
+        Assert.Equal("general", _zapret.Current);
+
+        _probe.BreaksInternet.Add("general");
+        await _watchdog.CheckAsync(default);
+
+        Assert.Equal("ALT", _zapret.Current);
+        Assert.Equal(ZapretState.Working, State);
+    }
+
+    [Fact]
+    public async Task Search_keeps_vpn_fallback_until_a_working_alt_is_found()
+    {
+        await _watchdog.StartAsync(default);
+        Assert.Equal(ZapretState.Failed, State);
+        Assert.True(_vpn.Carries(RouteSet.YouTube));
+
+        _zapret.Works("ALT3");
+        _time.Advance(TimeSpan.FromHours(1.5));
+        var appliedBefore = _vpn.Applied.Count;
+        await _watchdog.CheckAsync(default);
+
+        Assert.Equal(ZapretState.Working, State);
+        Assert.Equal("ALT3", _zapret.Current);
+        // Пока шёл перебор, YouTube не терял VPN: снят только в самом конце, когда нашёлся альт
+        var during = _vpn.Applied.Skip(appliedBefore).ToList();
+        Assert.All(during.Take(during.Count - 1), set => Assert.Contains(RouteSet.YouTube, set));
+        Assert.DoesNotContain(RouteSet.YouTube, _vpn.Routes);
+    }
+
+    [Fact]
+    public async Task Broken_driver_of_one_engine_moves_search_to_the_other_engine()
+    {
+        var zapret = new FakeZapret("general", "ALT", "2.0 general", "2.0 ALT");
+        zapret.UseEngine2("2.0 general", "2.0 ALT");
+        zapret.BreakDriverOf1 = true;
+        zapret.Works("2.0 ALT");
+        var watchdog = new Watchdog(zapret, _telegram, _vpn, new FakeProbe(zapret, _telegram, _vpn), _settings,
+            new WatchdogOptions { WarmUp = TimeSpan.Zero, MinSwitchInterval = TimeSpan.Zero }, _time);
+
+        await watchdog.StartAsync(default);
+
+        Assert.Equal(ZapretState.Working, watchdog.Status.State);
+        Assert.Equal("2.0 ALT", zapret.Current);
+        Assert.Equal(["general", "2.0 general", "2.0 ALT"], zapret.Started);
+        Assert.False(watchdog.Status.NeedsReboot);
+    }
+
+    [Fact]
+    public async Task Finalist_that_opens_nothing_on_full_measure_cannot_win()
+    {
+        // Отсев смотрит заголовки: general и ALT «быстрые», но на полной загрузке general не открыл ничего
+        var speed = new FakeSpeed(_zapret) { ["general"] = (0, 48000), ["ALT"] = (4, 1500), ["ALT2"] = (4, 2500), ["ALT3"] = (4, 3500) };
+        speed.Quick["general"] = (4, 300);
+        speed.Quick["ALT"] = (4, 500);
+        var watchdog = new Watchdog(_zapret, _telegram, _vpn, _probe, _settings,
+            new WatchdogOptions { WarmUp = TimeSpan.Zero, MinSwitchInterval = TimeSpan.Zero }, _time, speed);
+        _zapret.Works("ALT", "ALT2", "ALT3");
+        _settings.Update(s => s.StrategyMode = StrategyModes.Fastest);
+
+        await watchdog.StartAsync(default);
+
+        Assert.Equal("ALT", _zapret.Current);
+        Assert.Equal("ALT", _settings.Load().LastStrategyId);
+        Assert.Equal(ZapretState.Working, watchdog.Status.State);
     }
 
     [Fact]
@@ -928,8 +1035,8 @@ public sealed class WatchdogTests : IDisposable
             StartedStrategies.Add(strategy);
             if (Throws)
                 throw new InvalidOperationException("winws упал");
-            DriverBroken = BreakDriver;
-            if (BreakDriver)
+            DriverBroken = BreakDriver || BreakDriverOf1 && !strategy.IsWinws2;
+            if (DriverBroken)
             {
                 IsRunning = false;
                 LastError = "Не открывается драйвер zapret (WinDivert). Перезагрузи компьютер";
@@ -955,6 +1062,12 @@ public sealed class WatchdogTests : IDisposable
 
         public bool DriverBroken { get; private set; }
         public bool BreakDriver { get; set; }
+
+        /// <summary>Сломан драйвер только у движка 1.x: альты 2.0 запускаются.</summary>
+        public bool BreakDriverOf1 { get; set; }
+
+        public void UseEngine2(params string[] ids) =>
+            Strategies = Strategies.Select(s => ids.Contains(s.Id) ? s with { Engine = Strategy.Winws2 } : s).ToList();
     }
 
     private sealed class FakeTelegram : ITelegramProxy
@@ -1015,6 +1128,9 @@ public sealed class WatchdogTests : IDisposable
     {
         public bool Internet { get; set; } = true;
 
+        /// <summary>Альты, с которыми не открывается вообще ничего, даже контрольный сайт.</summary>
+        public HashSet<string> BreaksInternet { get; } = [];
+
         /// <summary>Доходит ли прокси Telegram до серверов Telegram напрямую.</summary>
         public bool TelegramUpstream { get; set; } = true;
 
@@ -1048,9 +1164,10 @@ public sealed class WatchdogTests : IDisposable
                     FailNext--;
             }
             var effect = zapret.Effect;
+            var internet = Internet && !(zapret.IsRunning && zapret.Current is { } alt && BreaksInternet.Contains(alt));
 
             // Напрямую — только то, что пробивает zapret; иначе ещё и то, что идёт через живой VPN
-            var results = services.ToDictionary(s => s, s => Internet && s switch
+            var results = services.ToDictionary(s => s, s => internet && s switch
             {
                 Service.YouTube => !fail && effect.YouTube || !direct.Contains(s) && vpn.Carries(RouteSet.YouTube),
                 Service.Discord => !fail && effect.Discord || !direct.Contains(s) && vpn.Carries(RouteSet.Discord),
@@ -1058,17 +1175,21 @@ public sealed class WatchdogTests : IDisposable
                 Service.Ai => vpn.HasKey && !vpn.Stopped && vpn.Result == VpnState.Connected,
                 _ => false,
             });
-            return Task.FromResult(new HealthReport(results, Internet));
+            return Task.FromResult(new HealthReport(results, internet));
         }
     }
 
     /// <summary>Замер скорости: сколько адресов из 4 открыл альт и за сколько миллисекунд.</summary>
     private sealed class FakeSpeed(FakeZapret zapret) : Dictionary<string, (int Ok, double Ms)>, IZapretSpeedProbe
     {
+        /// <summary>Что покажет быстрый отсев, если не то же, что точный замер.</summary>
+        public Dictionary<string, (int Ok, double Ms)> Quick { get; } = [];
+
         public Task<(int Ok, int Total, double Milliseconds)> MeasureZapretAsync(CancellationToken ct) =>
             Task.FromResult(zapret.Current is { } id && TryGetValue(id, out var r) ? (r.Ok, 4, r.Ms) : (0, 4, 48000.0));
 
-        public Task<(int Ok, int Total, double Milliseconds)> QuickCheckZapretAsync(CancellationToken ct) => MeasureZapretAsync(ct);
+        public Task<(int Ok, int Total, double Milliseconds)> QuickCheckZapretAsync(CancellationToken ct) =>
+            zapret.Current is { } id && Quick.TryGetValue(id, out var q) ? Task.FromResult((q.Ok, 4, q.Ms)) : MeasureZapretAsync(ct);
     }
 
     private sealed class FakeTime : TimeProvider

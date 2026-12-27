@@ -147,6 +147,37 @@ public sealed class TunnelDnsTests
     }
 
     [Fact]
+    public async Task Without_vpn_own_dns_switches_adapters_with_all_safeguards_and_moves_to_vpn_later()
+    {
+        // Провайдер подменяет DNS, а VPN нет: свой DNS — запасным способом, с файлом прежних DNS и задачей
+        var (hijack, system, windows, guard) = Hijack();
+
+        Assert.True(await hijack.StartStandaloneAsync());
+
+        Assert.True(hijack.Active);
+        Assert.True(hijack.Standalone);
+        Assert.False(hijack.TunnelMode);
+        Assert.False(guard.Enabled); // WFP без VPN не включаем
+        Assert.Equal(["127.0.0.1"], windows.Read("ipv4", "{2}"));
+        Assert.True(system.HasBackup);
+        Assert.Equal(1, windows.TaskInstalls);
+        // Повторный вызов — ничего не делает
+        Assert.True(await hijack.StartStandaloneAsync());
+        Assert.Equal(1, windows.TaskInstalls);
+
+        // VPN подключился — свой DNS запускается заново, уже основным способом
+        Assert.True(await Start(hijack));
+
+        Assert.False(hijack.Standalone);
+        Assert.True(hijack.TunnelMode);
+        Assert.Equal(["8.8.8.8"], windows.Read("ipv4", "{2}"));
+        Assert.False(system.HasBackup);
+
+        await hijack.StopAsync();
+        Assert.Equal(["8.8.8.8"], windows.Read("ipv4", "{2}"));
+    }
+
+    [Fact]
     public async Task Without_wfp_adapters_are_switched_as_before()
     {
         var (hijack, system, windows, guard) = Hijack();

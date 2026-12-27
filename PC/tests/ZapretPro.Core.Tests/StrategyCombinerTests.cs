@@ -69,7 +69,7 @@ public sealed class StrategyCombinerTests
     public void Real_alts_of_one_engine_glue_into_one_youtube_section()
     {
         var strategies = StrategyFile.Load(StrategiesPath).Strategies;
-        foreach (var (y, d) in new[] { ("ALT9", "general"), ("2.0 YouTube WS", "2.0 ALT"), ("2.0 ALT", "2.0 ALT9") })
+        foreach (var (y, d) in new[] { ("ALT9", "general"), ("2.0 general (YouTube ws-fake)", "2.0 ALT"), ("2.0 ALT", "2.0 ALT9") })
         {
             var youtube = strategies.Single(s => s.Id == y);
             var discord = strategies.Single(s => s.Id == d);

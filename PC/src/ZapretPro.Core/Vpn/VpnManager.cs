@@ -79,6 +79,9 @@ public sealed class VpnManager : IVpnTunnel
             LastError = $"Не удалось поставить службу VPN (код {code}): {output}";
             return false;
         }
+        // Служба ставится с автозапуском: если программа умрёт (свет, «Снять задачу»), VPN поднимался бы при каждом
+        // включении компьютера сам — с ключом знакомого и DNS 127.0.0.1. Запускает её только программа
+        await RunAsync(Path.Combine(Environment.SystemDirectory, "sc.exe"), $"config \"{ServiceName(TunnelName)}\" start= demand", ct);
 
         var deadline = DateTime.UtcNow + StartupTimeout;
         while (DateTime.UtcNow < deadline)
@@ -168,11 +171,24 @@ public sealed class VpnManager : IVpnTunnel
         }
     }
 
+    private static string ServiceName(string tunnel) => "AmneziaWGTunnel$" + tunnel;
+
+    /// <summary>
+    /// Программа упала, а служба VPN осталась (пропал свет, «Снять задачу», таймаут при выключении Windows) —
+    /// удалить её и конфиг с ключом. Зовётся при запуске программы и сторожем DNS после её падения.
+    /// </summary>
+    public static async Task RemoveLeftoverAsync(CancellationToken ct = default)
+    {
+        var manager = new VpnManager();
+        if (QueryService() is not null || File.Exists(manager.ConfPath))
+            await manager.StopAsync(ct);
+    }
+
     private static ServiceControllerStatus? QueryService(string tunnel = TunnelName)
     {
         try
         {
-            using var service = new ServiceController("AmneziaWGTunnel$" + tunnel);
+            using var service = new ServiceController(ServiceName(tunnel));
             return service.Status;
         }
         catch (InvalidOperationException)

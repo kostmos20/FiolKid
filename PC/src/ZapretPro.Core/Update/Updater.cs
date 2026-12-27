@@ -26,17 +26,21 @@ public sealed class Updater
     private readonly string _publicKey;
     private readonly string _workDir;
     private readonly string _latestUrl;
+    // Файлы последнего выпуска напрямую, без api.github.com: у API лимит 60 запросов в час на IP, а за мобильным
+    // CGNAT один IP у тысяч людей — прилетал 403, и обновление не находилось. Null — только через API (тесты)
+    private readonly string? _directBase;
 
     public Updater() : this(CreateClient(), PublicKey, Path.Combine(AppPaths.DataDir, "update"))
     {
     }
 
-    public Updater(HttpClient http, string publicKey, string workDir, string? latestUrl = null)
+    public Updater(HttpClient http, string publicKey, string workDir, string? latestUrl = null, string? directBase = null)
     {
         _http = http;
         _publicKey = publicKey;
         _workDir = workDir;
         _latestUrl = latestUrl ?? $"https://api.github.com/repos/{Repository}/releases/latest";
+        _directBase = directBase ?? (latestUrl is null ? $"https://github.com/{Repository}/releases/latest/download/" : null);
     }
 
     /// <summary>Версия программы (FiolKid.exe), а не этой библиотеки: у неё своего номера нет.</summary>
@@ -48,6 +52,60 @@ public sealed class Updater
     /// <summary>Есть ли версия новее <paramref name="current"/>. Null — нет (или выпусков ещё нет).</summary>
     /// <exception cref="UpdateException">Что-то не так: нет сети, подпись не сходится и т. п.</exception>
     public async Task<AvailableUpdate?> CheckAsync(Version current, CancellationToken ct)
+    {
+        if (_directBase is not null)
+        {
+            try
+            {
+                return await CheckDirectAsync(_directBase, current, ct);
+            }
+            catch (DirectUnavailable) when (!ct.IsCancellationRequested)
+            {
+                // Напрямую не скачалось — пробуем через API, как раньше. Чужая подпись — отказ без второй попытки
+            }
+        }
+        return await CheckApiAsync(current, ct);
+    }
+
+    /// <summary>Подписанное описание последнего выпуска — по прямой ссылке GitHub, без API.</summary>
+    private async Task<AvailableUpdate?> CheckDirectAsync(string baseUrl, Version current, CancellationToken ct)
+    {
+        byte[] manifestBytes;
+        string signature;
+        try
+        {
+            using (var response = await _http.GetAsync(baseUrl + UpdateManifest.ManifestName, ct))
+            {
+                if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    throw new DirectUnavailable();
+                response.EnsureSuccessStatusCode();
+                manifestBytes = await response.Content.ReadAsByteArrayAsync(ct);
+            }
+            signature = await _http.GetStringAsync(baseUrl + UpdateManifest.SignatureName, ct);
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested)
+        {
+            throw new DirectUnavailable();
+        }
+        var manifest = VerifiedManifest(manifestBytes, signature, out var version);
+        if (version <= current)
+            return null;
+        return new AvailableUpdate(version, manifest.Notes, new Uri(baseUrl + manifest.File), manifest.Sha256, manifest.Size);
+    }
+
+    private UpdateManifest VerifiedManifest(byte[] manifestBytes, string signature, out Version version)
+    {
+        if (!UpdateManifest.Verify(manifestBytes, signature, _publicKey))
+            throw new UpdateException("подпись выпуска не сходится — это не официальное обновление, ставить не буду");
+        var manifest = UpdateManifest.Parse(manifestBytes)
+                       ?? throw new UpdateException("описание выпуска не читается");
+        if (!Version.TryParse(manifest.Version, out var parsed))
+            throw new UpdateException($"непонятная версия «{manifest.Version}»");
+        version = parsed;
+        return manifest;
+    }
+
+    private async Task<AvailableUpdate?> CheckApiAsync(Version current, CancellationToken ct)
     {
         Release? release;
         try
@@ -81,12 +139,7 @@ public sealed class Updater
             throw new UpdateException($"описание выпуска не скачалось: {e.Message}");
         }
 
-        if (!UpdateManifest.Verify(manifestBytes, signature, _publicKey))
-            throw new UpdateException("подпись выпуска не сходится — это не официальное обновление, ставить не буду");
-        var manifest = UpdateManifest.Parse(manifestBytes)
-                       ?? throw new UpdateException("описание выпуска не читается");
-        if (!Version.TryParse(manifest.Version, out var version))
-            throw new UpdateException($"непонятная версия «{manifest.Version}»");
+        var manifest = VerifiedManifest(manifestBytes, signature, out var version);
         if (version <= current)
             return null;
 
@@ -178,3 +231,6 @@ public sealed class Updater
 }
 
 public sealed class UpdateException(string message) : Exception(message);
+
+/// <summary>Прямая ссылка на выпуск не ответила — пробуем через API.</summary>
+internal sealed class DirectUnavailable() : Exception("описание выпуска по прямой ссылке не скачалось");

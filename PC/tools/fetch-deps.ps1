@@ -21,19 +21,20 @@ $deps = @(
         Unzip  = $true
     },
     @{
-        # Новое поколение: winws2 (zapret2, стратегии на Lua) — в том числе альты «YouTube WS» для тех,
-        # у кого ролики YouTube не грузятся совсем. Пока релиз-кандидат, поэтому идёт в дополнение к 1.10.4
+        # Новое поколение: winws2 (zapret2, стратегии на Lua) с режимом «YouTube WS» поверх любого альта —
+        # для тех, у кого сайт YouTube открывается, а ролики нет. Идёт в дополнение к 1.10.4: у части людей
+        # старая ветка работает лучше
         Name   = 'zapret2'
-        Source = 'Flowseal/zapret-discord-youtube 2.0.0-rc2'
-        Url    = 'https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.0-rc2/zapret-discord-youtube-2.0.0-rc2.zip'
-        Sha256 = 'fcb3588a679413db96793e731cea8762bdd509e9991949dee552732b4228e3cc'
+        Source = 'Flowseal/zapret-discord-youtube 2.0.0'
+        Url    = 'https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.0/zapret-discord-youtube-2.0.0.zip'
+        Sha256 = 'd684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70'
         Unzip  = $true
     },
     @{
         Name   = 'tg-ws-proxy'
-        Source = 'Flowseal/tg-ws-proxy v1.11.2'
-        Url    = 'https://github.com/Flowseal/tg-ws-proxy/releases/download/v1.11.2/TgWsProxy_windows.exe'
-        Sha256 = '54acaa989858dd0f90eca3d18a93125fac3d8f702fc25cff8900d6098f725853'
+        Source = 'Flowseal/tg-ws-proxy v1.12.0'
+        Url    = 'https://github.com/Flowseal/tg-ws-proxy/releases/download/v1.12.0/TgWsProxy_windows.exe'
+        Sha256 = '859575ced24c65fadfa189bef8c75611f3f0a149633e553320434625fa84d67a'
         Unzip  = $false
     },
     @{
@@ -48,9 +49,9 @@ $deps = @(
     @{
         # Ядро для VPN по ссылке-подписке (VLESS Reality, Hysteria2 и др.)
         Name   = 'sing-box'
-        Source = 'SagerNet/sing-box v1.14.3'
-        Url    = 'https://github.com/SagerNet/sing-box/releases/download/v1.14.3/sing-box-1.14.3-windows-amd64.zip'
-        Sha256 = 'd8b86ef58936dba9230ec6a57ffa4243933f3c14ef4809828b6c553440ed1518'
+        Source = 'SagerNet/sing-box v1.14.11'
+        Url    = 'https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-windows-amd64.zip'
+        Sha256 = '8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405'
         Unzip  = $true
     }
 )

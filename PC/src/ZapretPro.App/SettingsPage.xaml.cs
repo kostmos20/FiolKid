@@ -197,7 +197,9 @@ public partial class SettingsPage : UserControl
             : auto
                 ? (chosen.Count > 0 ? $"Сейчас через: {string.Join(", ", chosen)}. " : "") +
                   "Перед подключением программа меряет все серверы и берёт самые быстрые. Серверы с выходом из России для нейросетей не берёт."
-                : "Подключаюсь только к выбранному серверу. Нажми на другой, чтобы сменить.";
+                : _engine.ManualServerDown && chosen.Count > 0
+                    ? $"Выбранный сервер не отвечает — пока через: {string.Join(", ", chosen)}. Вернусь на него, как только оживёт."
+                    : "Подключаюсь только к выбранному серверу. Нажми на другой, чтобы сменить.";
         MeasureServersButton.IsEnabled = !measuring;
         MeasureServersText.Text = measuring ? "Замеряю…" : "Замерить серверы";
 

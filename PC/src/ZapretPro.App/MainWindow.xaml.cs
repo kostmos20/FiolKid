@@ -183,6 +183,8 @@ public partial class MainWindow : Window
             _ when problems == 0 => ("Всё работает", "Можно пользоваться привычными сервисами."),
             _ when looks[Service.Telegram] == ServiceLook.NeedsConnect && problems == 1
                 => ("Почти всё работает", "Осталось подключить Telegram — нажми «Подключить»"),
+            _ when _engine.DnsSpoofText is { Problem: true } spoof
+                => ("Провайдер подменяет DNS", spoof.Text + ". Сайты в браузере могут не открываться — пришли отчёт из «Журнала»"),
             _ => ("Почти всё работает", "Если не наладится само — открой «Журнал» и пришли отчёт"),
         };
 
@@ -208,7 +210,9 @@ public partial class MainWindow : Window
             UpdateButton.Visibility = Visibility.Collapsed;
         }
         // Игровой режим действует — говорим об этом внизу главной
-        FooterText.Text = on && _engine.GameModeText is { } gameMode ? gameMode : "Привычные сайты работают как обычно";
+        FooterText.Text = on && _engine.GameModeText is { } gameMode ? gameMode
+            : _engine.DnsSpoofText is { } dnsSpoof ? dnsSpoof.Text
+            : "Привычные сайты работают как обычно";
 
         SetBlinking(busy);
     }

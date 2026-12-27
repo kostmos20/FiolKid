@@ -53,7 +53,9 @@ public interface IHealthProbe
 
 /// <summary>
 /// Проверяет именно целевые сервисы, а не «есть ли интернет»: HTTPS-запрос,
-/// успех = прошло TLS-рукопожатие и пришли заголовки ответа (любой код).
+/// успех = прошло TLS-рукопожатие, пришли заголовки ответа (любой код) и докачалось начало страницы
+/// (до <see cref="ProbeBytes"/>): провайдеры в России «замораживают» соединение после 16–20 КБ — по одним
+/// заголовкам такой альт выглядел рабочим, а видео не грузилось.
 /// Каждый раз новые соединения: старое, установленное до блокировки, показало бы ложный успех.
 /// Не прошедшую проверку повторяем один раз: единичный сбой (например, в момент
 /// подключения VPN) не должен красить индикатор на всё время до следующей проверки.
@@ -62,6 +64,10 @@ public sealed class HealthChecker : IHealthProbe, IZapretSpeedProbe
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(7);
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
+    // Весь запрос вместе с телом: после заголовков HttpClient.Timeout уже не действует, и зависшее
+    // чтение держало бы сторож вечно
+    private static readonly TimeSpan RequestLimit = TimeSpan.FromSeconds(12);
+    internal const int ProbeBytes = 128 * 1024;
     private const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 
     private static readonly Dictionary<Service, string[]> Targets = new()
@@ -71,8 +77,9 @@ public sealed class HealthChecker : IHealthProbe, IZapretSpeedProbe
         [Service.Discord] = ["https://discord.com/"],
     };
 
-    // Сайт из списка исключений zapret, не заблокирован в России
-    private const string ControlUrl = "https://ya.ru/";
+    // Сайты из списка исключений zapret, не заблокированы в России и открываются из-за границы. Два — чтобы
+    // одна заминка ya.ru не выглядела как «нет интернета» и не останавливала перебор
+    private static readonly string[] ControlUrls = ["https://ya.ru/", "https://vk.com/"];
 
     // Служебная страница Cloudflare: отвечает текстом с полем loc= — страной, из которой виден запрос
     private const string AiTraceUrl = "https://chatgpt.com/cdn-cgi/trace";
@@ -136,14 +143,14 @@ public sealed class HealthChecker : IHealthProbe, IZapretSpeedProbe
         using var directHttp = new HttpClient(DirectNet.Handler(Timeout)) { Timeout = Timeout };
         directHttp.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
 
-        var control = OpenAsync(directHttp, ControlUrl, ct);
+        var control = ControlAsync(directHttp, ct);
         var checks = services.ToDictionary(s => s, s => CheckServiceAsync(direct.Contains(s) ? directHttp : http, s, ct, direct.Contains(s)));
 
         await Task.WhenAll(checks.Values.Cast<Task>().Append(control));
         var problems = checks
             .Where(c => c.Value.Result.Problem is not null)
             .ToDictionary(c => c.Key, c => c.Value.Result.Problem!);
-        return new HealthReport(checks.ToDictionary(c => c.Key, c => c.Value.Result.Problem is null), control.Result is null)
+        return new HealthReport(checks.ToDictionary(c => c.Key, c => c.Value.Result.Problem is null), control.Result)
         {
             AiCountry = checks.TryGetValue(Service.Ai, out var ai) ? ai.Result.Country : null,
             AiExitIp = ai?.Result.ExitIp,
@@ -191,14 +198,43 @@ public sealed class HealthChecker : IHealthProbe, IZapretSpeedProbe
         return (failed.Count == 0 ? null : string.Join("; ", failed.Select(f => $"{new Uri(f.Url).Host}: {f.Problem}")), null, null);
     }
 
-    /// <summary>Null — открылся, иначе — коротко, что пошло не так.</summary>
-    private static async Task<string?> OpenAsync(HttpClient http, string url, CancellationToken ct)
+    /// <summary>Есть ли интернет: открылся хоть один контрольный сайт (заголовков достаточно).</summary>
+    private static async Task<bool> ControlAsync(HttpClient http, CancellationToken ct)
     {
+        var results = await Task.WhenAll(ControlUrls.Select(u => OpenAsync(http, u, ct, readBody: false)));
+        return results.Any(r => r is null);
+    }
+
+    /// <summary>
+    /// Null — открылся, иначе — коротко, что пошло не так. <paramref name="readBody"/> — ещё и докачать начало
+    /// ответа (до <see cref="ProbeBytes"/> или до конца, если ответ короче).
+    /// </summary>
+    internal static async Task<string?> OpenAsync(HttpClient http, string url, CancellationToken ct, bool readBody = true,
+        TimeSpan? requestLimit = null)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(requestLimit ?? RequestLimit);
+        var headers = false;
+        var got = 0;
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url) { Version = HttpVersion.Version11 };
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token);
+            headers = true;
+            if (readBody)
+            {
+                await using var body = await response.Content.ReadAsStreamAsync(limit.Token);
+                var buffer = new byte[16 * 1024];
+                int read;
+                while (got < ProbeBytes && (read = await body.ReadAsync(buffer, limit.Token)) > 0)
+                    got += read;
+            }
             return null;
+        }
+        catch (Exception e) when (headers && IsNetworkError(e, ct))
+        {
+            // Заголовки пришли, а страница встала посреди загрузки — так выглядит «заморозка» после 16–20 КБ
+            return $"страница оборвалась после {got / 1024} КБ (похоже на замедление провайдером)";
         }
         catch (Exception e) when (IsNetworkError(e, ct))
         {
@@ -219,14 +255,14 @@ public sealed class HealthChecker : IHealthProbe, IZapretSpeedProbe
     }
 
     private static bool IsNetworkError(Exception e, CancellationToken ct) =>
-        e is HttpRequestException or TaskCanceledException or SocketException or IOException && !ct.IsCancellationRequested;
+        e is HttpRequestException or OperationCanceledException or SocketException or IOException && !ct.IsCancellationRequested;
 
     private const string DnsProblem = "не узнал адрес (DNS)";
 
     private static string Describe(Exception e) => e switch
     {
         HttpRequestException { InnerException: DirectDnsException } => DnsProblem,
-        TaskCanceledException => $"нет ответа за {Timeout.TotalSeconds:0} с",
+        OperationCanceledException => $"нет ответа за {Timeout.TotalSeconds:0} с",
         HttpRequestException { InnerException: SocketException s } => $"не соединиться ({s.SocketErrorCode})",
         HttpRequestException { InnerException: System.Security.Authentication.AuthenticationException } => "сбой TLS (похоже на блокировку)",
         HttpRequestException { InnerException: IOException } => "соединение оборвалось (похоже на блокировку)",

@@ -50,6 +50,9 @@ public static partial class YouTubeVideoServer
             _triedAt = DateTime.UtcNow;
         }
 
+        // Вся загрузка страницы целиком: после заголовков Timeout у HttpClient не действует
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(PageTimeout * 2);
         try
         {
             using var handler = DirectNet.Handler(PageTimeout);
@@ -60,13 +63,13 @@ public static partial class YouTubeVideoServer
             request.Headers.AcceptLanguage.ParseAdd("ru-RU,ru;q=0.9");
             // Без согласия на cookie в Европе YouTube отдаёт страницу-заглушку вместо ролика
             request.Headers.Add("Cookie", "SOCS=CAI");
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            await using var body = await response.Content.ReadAsStreamAsync(ct);
+            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token);
+            await using var body = await response.Content.ReadAsStreamAsync(limit.Token);
             using var reader = new StreamReader(body, Encoding.UTF8);
             var buffer = new char[64 * 1024];
             var page = new StringBuilder();
             int read;
-            while (page.Length < MaxPage && (read = await reader.ReadAsync(buffer, ct)) > 0)
+            while (page.Length < MaxPage && (read = await reader.ReadAsync(buffer, limit.Token)) > 0)
             {
                 page.Append(buffer, 0, read);
                 // Адрес встречается в первой трети страницы — дальше не качаем
@@ -81,7 +84,7 @@ public static partial class YouTubeVideoServer
                 }
             }
         }
-        catch (Exception e) when (e is HttpRequestException or IOException or TaskCanceledException && !ct.IsCancellationRequested)
+        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
         {
         }
         lock (Sync)

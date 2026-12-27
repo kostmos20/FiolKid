@@ -46,6 +46,12 @@ public sealed class AppSettings
     public DateTimeOffset? ServerBenchmarkAt { get; set; }
     public List<Vpn.ServerScore>? ServerBenchmark { get; set; }
 
+    /// <summary>
+    /// Steam напрямую не открывался — пускаем его через zapret (убран из исключений). По умолчанию нет: у большинства
+    /// Steam открывается и так, а zapret мог бы ему помешать.
+    /// </summary>
+    public bool SteamViaZapret { get; set; }
+
     /// <summary>Игровой режим: пока идёт любая игра, ничего не переключать. По умолчанию выключен.</summary>
     public bool GameMode { get; set; }
 
@@ -82,33 +88,81 @@ public sealed class SettingsStore
         _path = path;
     }
 
+    private string BackupPath => _path + ".bak";
+
     public AppSettings Load()
     {
         lock (_lock)
+            return LoadCore().Settings;
+    }
+
+    /// <summary>
+    /// Настройки из файла, а если он не читается — из копии .bak. <c>Readable</c> false — не прочитался ни тот,
+    /// ни другой, хотя файл есть: поверх такого писать нельзя, иначе пропали бы ключ прокси Telegram, игры и альт.
+    /// </summary>
+    private (AppSettings Settings, bool Readable, bool FromMain) LoadCore()
+    {
+        if (!File.Exists(_path) && !File.Exists(BackupPath))
+            return (new AppSettings(), true, false);
+        foreach (var path in new[] { _path, BackupPath })
         {
-            try
+            // Файл бывает на мгновение занят антивирусом — пару попыток
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                return File.Exists(_path)
-                    ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(_path)) ?? new AppSettings()
-                    : new AppSettings();
-            }
-            catch (Exception e) when (e is JsonException or IOException)
-            {
-                return new AppSettings();
+                try
+                {
+                    if (!File.Exists(path))
+                        break;
+                    if (JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path)) is { } settings)
+                        return (settings, true, path == _path);
+                    break;
+                }
+                catch (JsonException)
+                {
+                    break;
+                }
+                catch (IOException)
+                {
+                    Thread.Sleep(50);
+                }
             }
         }
+        return (new AppSettings(), false, false);
     }
 
     public void Update(Action<AppSettings> change)
     {
         lock (_lock)
         {
-            var settings = Load();
+            var (settings, readable, fromMain) = LoadCore();
+            if (!readable)
+            {
+                // Ни файл, ни копия не прочитались. Битый файл сохраняем рядом, чтобы было что разобрать
+                try
+                {
+                    if (File.Exists(_path))
+                        File.Copy(_path, _path + ".broken", overwrite: true);
+                }
+                catch (IOException)
+                {
+                    return; // занят — не затираем настройки значениями по умолчанию
+                }
+            }
             change(settings);
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
             var temp = _path + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(settings, Json));
-            File.Move(temp, _path, overwrite: true);
+            using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var bytes = System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(settings, Json));
+                file.Write(bytes);
+                // На диск, а не в кэш: при пропаже света после Move иначе мог остаться пустой файл
+                file.Flush(flushToDisk: true);
+            }
+            // Прежний файл — в .bak. Он не прочитался (взяли из .bak) — копию не трогаем, хорошая там
+            if (File.Exists(_path) && fromMain)
+                File.Replace(temp, _path, BackupPath, ignoreMetadataErrors: true);
+            else
+                File.Move(temp, _path, overwrite: true);
         }
     }
 }

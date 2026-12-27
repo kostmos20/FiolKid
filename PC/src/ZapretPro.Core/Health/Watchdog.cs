@@ -68,6 +68,11 @@ public sealed record WatchdogOptions
     /// <summary>Паузы между попытками поднять неработающий VPN: каждая следующая длиннее, последняя повторяется.</summary>
     public IReadOnlyList<TimeSpan> VpnRetryDelays { get; init; } =
         [TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5)];
+    /// <summary>
+    /// Дольше этого одна проверка не длится, даже если соединение повисло посреди загрузки: иначе сторож
+    /// zapret зависал бы навсегда («Подбираю альт…» без конца).
+    /// </summary>
+    public TimeSpan ProbeTimeout { get; init; } = TimeSpan.FromSeconds(60);
 }
 
 /// <summary>
@@ -236,9 +241,21 @@ public sealed class Watchdog
         _life.Cancel();
         await VpnSettledAsync();
 
-        // Драйвер WinDivert не выгружаем: принудительная остановка могла оставить его «застрявшим»,
-        // и до перезагрузки zapret не запускался (FWP_E_IN_USE). Он выгрузится сам при перезагрузке.
-        _zapret.Stop();
+        // Дождаться идущего перебора или замера (он видит _running и выходит после текущего альта):
+        // иначе он успел бы запустить winws уже после нашей остановки — «Выключено», а winws работает.
+        // Ждём не вечно: зависшая проверка всё равно ограничена ProbeTimeout
+        var gotGate = await _zapretGate.WaitAsync(_options.ProbeTimeout + TimeSpan.FromSeconds(5));
+        try
+        {
+            // Драйвер WinDivert не выгружаем: принудительная остановка могла оставить его «застрявшим»,
+            // и до перезагрузки zapret не запускался (FWP_E_IN_USE). Он выгрузится сам при перезагрузке.
+            _zapret.Stop();
+        }
+        finally
+        {
+            if (gotGate)
+                _zapretGate.Release();
+        }
         _telegram.Stop();
         await _vpn.StopAsync(ct);
         lock (_sync)
@@ -363,9 +380,41 @@ public sealed class Watchdog
         }
     }
 
+    /// <summary>
+    /// Альты, которых больше нет в списке, и чем их заменить. В zapret 2.0.0 «YouTube WS» стал режимом поверх
+    /// любого альта (у нас он включён во всех альтах 2.0), отдельных «YouTube WS» и «YouTube WS2» нет.
+    /// </summary>
+    private static readonly Dictionary<string, string> ReplacedStrategies = new()
+    {
+        ["2.0 YouTube WS"] = "2.0 general",
+        ["2.0 YouTube WS2"] = "2.0 general",
+    };
+
+    /// <summary>Сохранённый (или выбранный вручную) альт убрали из списка — тихо переводим на замену, без ошибки.</summary>
+    private void MigrateRemovedStrategies()
+    {
+        var settings = _settings.Load();
+        string? Replace(string? id) =>
+            id is not null && IndexOf(id) < 0 && ReplacedStrategies.TryGetValue(id, out var to) && IndexOf(to) >= 0 ? to : null;
+        var last = Replace(settings.LastStrategyId);
+        var manual = Replace(settings.ManualStrategyId);
+        if (last is null && manual is null)
+            return;
+        _settings.Update(s =>
+        {
+            if (last is not null)
+                s.LastStrategyId = last;
+            if (manual is not null)
+                s.ManualStrategyId = manual;
+        });
+        Write($"Альт «{settings.ManualStrategyId ?? settings.LastStrategyId}» в zapret 2.0.0 стал режимом поверх всех альтов 2.0 — " +
+              $"перевожу на «{manual ?? last}»");
+    }
+
     /// <summary>С какого альта начать — по режиму из настроек.</summary>
     private async Task StartStrategyAsync(CancellationToken ct, string? reason = null)
     {
+        MigrateRemovedStrategies();
         var settings = _settings.Load();
         if (ManualIndex(settings) is { } manual)
         {
@@ -415,28 +464,37 @@ public sealed class Watchdog
     {
         var strategies = _zapret.Strategies;
         _failures = 0;
-        _lastSearch = _time.GetUtcNow();
         _deferred = false;
         _measuring = true;
         SetState(ZapretState.Searching);
         StrategyScore? best;
+        StrategyScore? fallbackStart = null;
         try
         {
-            // Замер идёт напрямую, мимо туннеля, — запасной канал ему не мешает; снимаем его, потому что
-            // сейчас выберем альт заново
-            ClearZapretFallback();
+            // Замер идёт напрямую, мимо туннеля, — запасной канал ему не мешает и остаётся, пока не найдём альт:
+            // иначе на все минуты замера YouTube и Discord пропадали бы совсем
 
             Write(all ? $"Замеряю все альты подряд ({strategies.Count} шт.)" : $"Подбираю самый быстрый альт ({strategies.Count} шт.)");
             var started = _time.GetUtcNow();
             var screened = new Dictionary<string, StrategyScore>();
             var driverBroken = false;
-            foreach (var index in ScreeningOrder())
+            var brokenEngines = new HashSet<bool>();
+            var order = ScreeningOrder();
+            for (var n = 0; n < order.Count; n++)
             {
+                if (!_running)
+                    break;
+                var index = order[n];
                 var id = StrategyAt(index).Id;
+                if (brokenEngines.Contains(StrategyAt(index).IsWinws2))
+                {
+                    screened[id] = new StrategyScore(id, 0, 0, double.MaxValue);
+                    continue;
+                }
                 var score = await TryStrategyAsync(index, _options.ScreenWarmUp, _speed!.QuickCheckZapretAsync, ct);
                 if (score is null)
                 {
-                    if (_zapret.DriverBroken)
+                    if (_zapret.DriverBroken && EngineBroken(StrategyAt(index), brokenEngines, order.Skip(n + 1)))
                     {
                         driverBroken = true;
                         break;
@@ -453,28 +511,33 @@ public sealed class Watchdog
                 }
             }
 
-            // Второй проход: точная скорость только у лучших по отсеву
-            var maxOk = screened.Values.Select(s => s.Ok).DefaultIfEmpty(0).Max();
-            var finalists = screened.Values.Where(s => s.Ok > 0 && s.Ok == maxOk)
-                .OrderBy(s => s.Milliseconds).Take(_options.Finalists).ToList();
+            // Второй проход: точная скорость у лучших по отсеву. Отсев смотрит только заголовки, поэтому
+            // финалист, который на точном замере не открыл ничего, победить не может — вместо него меряем
+            // следующего по отсеву, пока не наберём нужное число рабочих (но не бесконечно)
+            var candidates = screened.Values.Where(s => s.Ok > 0)
+                .OrderByDescending(s => s.Ok).ThenBy(s => s.Milliseconds).ToList();
             var measured = new List<StrategyScore>();
-            if (finalists.Count > 1 && !driverBroken)
+            var attempts = 0;
+            if (!driverBroken)
             {
-                foreach (var finalist in finalists)
+                foreach (var candidate in candidates)
                 {
-                    var score = await TryStrategyAsync(IndexOf(finalist.Id), _options.WarmUp, _speed!.MeasureZapretAsync, ct);
+                    if (!_running || measured.Count(s => s.Ok > 0) >= _options.Finalists || attempts >= _options.Finalists + MaxExtraFinalists)
+                        break;
+                    attempts++;
+                    var score = await TryStrategyAsync(IndexOf(candidate.Id), _options.WarmUp, _speed!.MeasureZapretAsync, ct);
                     if (score is not null)
                         measured.Add(score);
                 }
             }
-            // Быстрый отсев и точный замер меряют разное (заголовки и полную загрузку) — не смешиваем:
-            // был точный замер — решает он, иначе лучший по отсеву
-            best = measured.Where(s => s.Ok > 0).OrderByDescending(s => s.Ok).ThenBy(s => s.Milliseconds).FirstOrDefault()
-                   ?? finalists.FirstOrDefault();
+            // Решает только точный замер: отсев и замер меряют разное (заголовки и полную загрузку)
+            best = measured.Where(s => s.Ok > 0).OrderByDescending(s => s.Ok).ThenBy(s => s.Milliseconds).FirstOrDefault();
+            if (best is null && candidates.Count > 0)
+                fallbackStart = candidates[0];
             Write($"Подбор занял {(_time.GetUtcNow() - started).TotalSeconds:0} с");
 
             // Неполный замер (завис драйвер) и пустой (не было интернета) не сохраняем: они не показывают, какой альт быстрее
-            if (!driverBroken && best is not null)
+            if (!driverBroken && (best is not null || fallbackStart is not null))
             {
                 var final = measured.ToDictionary(s => s.Id);
                 _settings.Update(s =>
@@ -491,10 +554,24 @@ public sealed class Watchdog
         finally
         {
             _measuring = false;
+            // С конца замера, а не с начала: замер идёт минуты, и иначе следующий перебор начался бы почти сразу
+            _lastSearch = _time.GetUtcNow();
         }
 
         if (best is null)
         {
+            // Ручной альт — не трогаем его, даже если замер ничего не дал
+            if (ManualIndex(_settings.Load()) is { } manualIndex)
+            {
+                await SearchAsync(manualIndex, ct, only: true);
+                return;
+            }
+            if (fallbackStart is not null)
+            {
+                Write($"На точном замере ни один альт не открыл ничего — проверяю по порядку, начиная с «{fallbackStart.Id}»");
+                await SearchAsync(IndexOf(fallbackStart.Id), ct);
+                return;
+            }
             Write("Замер ничего не дал — перебираю альты по порядку");
             await SearchAsync(0, ct);
             return;
@@ -526,16 +603,30 @@ public sealed class Watchdog
             return null;
         }
         await Task.Delay(warmUp, _time, ct);
-        var (ok, total, ms) = await check(ct);
-        Write($"Альт «{id}»: открылось {ok} из {total}, {ms / 1000:0.0} с");
-        return new StrategyScore(id, ok, total, ms);
+        // Зависшая проверка (обрыв посреди загрузки, сон компьютера) не должна держать подбор вечно
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(_options.ProbeTimeout);
+        try
+        {
+            var (ok, total, ms) = await check(limit.Token);
+            Write($"Альт «{id}»: открылось {ok} из {total}, {ms / 1000:0.0} с");
+            return new StrategyScore(id, ok, total, ms);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            Write($"Альт «{id}»: проверка зависла дольше {_options.ProbeTimeout.TotalSeconds:0} с — считаю, что не помог");
+            return new StrategyScore(id, 0, 1, _options.ProbeTimeout.TotalMilliseconds);
+        }
     }
+
+    // Сколько ещё альтов из отсева можно домерить, если финалисты на точном замере ничего не открыли
+    private const int MaxExtraFinalists = 3;
 
     /// <summary>
     /// В каком порядке проверять альты: сначала лучшие по прошлому замеру и текущий, потом остальные
     /// по списку. Так быстрые находятся сразу, и подбор чаще заканчивается раньше.
     /// </summary>
-    private IEnumerable<int> ScreeningOrder()
+    private List<int> ScreeningOrder()
     {
         var settings = _settings.Load();
         var previous = (settings.StrategyBenchmark ?? [])
@@ -644,6 +735,15 @@ public sealed class Watchdog
             var report = await ProbeZapretAsync(ct);
             if (!report.InternetOk)
             {
+                // Альт может сам ломать весь интернет (например, профиль без списка сайтов) — тогда ждать
+                // «пока появится интернет» бесполезно, надо менять альт
+                // Проверяем один раз, когда интернет пропал, а не на каждой проверке, пока его нет
+                if (_state is not (ZapretState.Failed or ZapretState.NoInternet) && _zapret.IsRunning && _current >= 0
+                    && await AltBreaksInternetAsync(StrategyAt(_current), ct))
+                {
+                    await RecoverStrategyAsync(ct);
+                    return;
+                }
                 if (_state != ZapretState.Failed)
                     SetState(ZapretState.NoInternet);
                 _failures = 0;
@@ -695,12 +795,26 @@ public sealed class Watchdog
     /// <param name="only">Проверить только альт <paramref name="start"/> (выбран вручную): не помог — недостающее через VPN.</param>
     private async Task SearchAsync(int start, CancellationToken ct, bool only = false)
     {
+        try
+        {
+            await SearchCoreAsync(start, ct, only);
+        }
+        finally
+        {
+            // С конца перебора, а не с начала: перебор идёт минуты, и иначе следующий начинался почти сразу
+            _lastSearch = _time.GetUtcNow();
+        }
+    }
+
+    private async Task SearchCoreAsync(int start, CancellationToken ct, bool only)
+    {
         var strategies = _zapret.Strategies;
         _failures = 0;
         _lastSearch = _time.GetUtcNow();
         _deferred = false;
         SetState(ZapretState.Searching);
-        ClearZapretFallback();
+        // Запасной канал не снимаем: проверки идут напрямую, мимо туннеля, а YouTube и Discord на всё время
+        // перебора остаются через VPN. Меняем его в конце — когда знаем, что тянет найденный альт
         // «Следующий после склейки» — это начало списка
         if (start < 0 || start >= strategies.Count + _combos.Count)
             start = 0;
@@ -708,6 +822,8 @@ public sealed class Watchdog
         var best = (Ok: 0, Index: -1, Missing: (IReadOnlyList<Service>)ZapretServices);
         var startErrors = 0;
         var driverBroken = false;
+        var rebootHelps = false;
+        var brokenEngines = new HashSet<bool>();
         // На каких альтах открылся только YouTube и только Discord — кандидаты для склейки
         var youtubeOnly = new List<int>();
         var discordOnly = new List<int>();
@@ -716,12 +832,36 @@ public sealed class Watchdog
         var order = only ? [start]
             : start >= strategies.Count ? [start, .. Enumerable.Range(0, strategies.Count)]
             : Enumerable.Range(0, strategies.Count).Select(i => (start + i) % strategies.Count).ToList();
-        var count = order.Count;
         var combosTried = 0;
+
+        // Список кончился, ни один альт не открыл всё — пробуем склеить YouTube от одного и Discord от другого.
+        // Зовётся и после альта, который не запустился: иначе последний сломанный альт отменял склейки
+        void MaybeAddCombo(int i)
+        {
+            if (i == order.Count - 1 && !only && combosTried < _options.MaxCombos
+                && NextCombo(youtubeOnly, discordOnly, order) is { } combo)
+            {
+                combosTried++;
+                Write($"Ни один альт не открыл всё сразу — склеиваю: YouTube от «{StrategyAt(combo.YouTube).Id}», " +
+                      $"Discord от «{StrategyAt(combo.Discord).Id}»");
+                order.Add(combo.Index);
+            }
+        }
+
         for (var i = 0; i < order.Count; i++)
         {
+            // Программу выключили посреди перебора — не запускать winws заново
+            if (!_running)
+                return;
             var index = order[i];
             var strategy = StrategyAt(index);
+            // Драйвер этого движка не открылся — его альты упадут так же, пробуем только альты другого
+            if (brokenEngines.Contains(strategy.IsWinws2))
+            {
+                startErrors++;
+                MaybeAddCombo(i);
+                continue;
+            }
             _current = index;
             Notify();
 
@@ -730,21 +870,29 @@ public sealed class Watchdog
                 startErrors++;
                 _lastError = _zapret.LastError;
                 Write($"Стратегия «{strategy.Id}» не запустилась: {_zapret.LastError}");
-                // Не открылся драйвер — остальные стратегии упадут так же, перебирать бессмысленно
-                if (_zapret.DriverBroken)
+                // Не открылся драйвер — у обоих движков сломан: перебирать бессмысленно
+                if (_zapret.DriverBroken && EngineBroken(strategy, brokenEngines, order.Skip(i + 1)))
                 {
                     driverBroken = true;
+                    rebootHelps = _zapret.RebootHelps;
                     break;
                 }
+                MaybeAddCombo(i);
                 continue;
             }
 
             await Task.Delay(_options.WarmUp, _time, ct);
-            var report = await ProbeZapretAsync(ct);
+            var report = await ProbeZapretAsync(ct, ZapretServices);
 
             if (!report.InternetOk)
             {
-                // Нет интернета — перебирать бессмысленно, оставляем эту стратегию и ждём
+                if (await AltBreaksInternetAsync(strategy, ct))
+                {
+                    // Без этого альта интернет есть — значит, ломает он; идём дальше по списку
+                    MaybeAddCombo(i);
+                    continue;
+                }
+                // Нет интернета и без zapret — перебирать бессмысленно, оставляем эту стратегию и ждём
                 Write("Нет интернета, перебор остановлен");
                 SetState(ZapretState.NoInternet);
                 return;
@@ -758,6 +906,7 @@ public sealed class Watchdog
                 _lastError = null;
                 _needsReboot = false;
                 Remember(index);
+                SetZapretFallback([]);
                 SetState(ZapretState.Working);
                 return;
             }
@@ -767,27 +916,18 @@ public sealed class Watchdog
             if (index < strategies.Count && missing.Count == 1)
                 (missing[0] == Service.Discord ? youtubeOnly : discordOnly).Add(index);
 
-            // Список кончился, ни один альт не открыл всё — пробуем склеить YouTube от одного и Discord от другого
-            if (i == order.Count - 1 && !only && combosTried < _options.MaxCombos
-                && NextCombo(youtubeOnly, discordOnly, order) is { } combo)
-            {
-                combosTried++;
-                Write($"Ни один альт не открыл всё сразу — склеиваю: YouTube от «{StrategyAt(combo.YouTube).Id}», " +
-                      $"Discord от «{StrategyAt(combo.Discord).Id}»");
-                order.Add(combo.Index);
-            }
+            MaybeAddCombo(i);
         }
 
-        _needsReboot = driverBroken;
-        if (driverBroken)
+        _needsReboot = driverBroken && rebootHelps;
+        if (_needsReboot)
             Write("Нужна перезагрузка компьютера: драйвер zapret завис");
 
         // Лучший и так запущен последним (например, единственный выбранный вручную) — не перезапускаем
         if (best.Index >= 0 && (best.Index == _current && _zapret.IsRunning || await _zapret.StartAsync(StrategyAt(best.Index), ct)))
         {
             _current = best.Index;
-            lock (_sync)
-                _zapretFallback.UnionWith(best.Missing);
+            SetZapretFallback(best.Missing, request: false);
             Write($"Полностью не помогла ни одна стратегия, оставляю «{StrategyAt(best.Index).Id}», " +
                   $"через запасной канал: {string.Join(", ", best.Missing)}");
             SetState(ZapretState.Partial);
@@ -796,8 +936,7 @@ public sealed class Watchdog
         {
             _zapret.Stop();
             _current = -1;
-            lock (_sync)
-                _zapretFallback.UnionWith(ZapretServices);
+            SetZapretFallback(ZapretServices, request: false);
             if (driverBroken)
                 _lastError = _zapret.LastError;
             else if (startErrors == order.Count)
@@ -828,16 +967,50 @@ public sealed class Watchdog
         return null;
     }
 
-    private void ClearZapretFallback()
+    /// <summary>
+    /// Драйвер не открылся на альте <paramref name="strategy"/>: запомнить его движок сломанным. True — альтов
+    /// другого, ещё живого движка дальше нет, перебор пора останавливать.
+    /// </summary>
+    private bool EngineBroken(Strategy strategy, HashSet<bool> brokenEngines, IEnumerable<int> rest)
+    {
+        brokenEngines.Add(strategy.IsWinws2);
+        if (!rest.Any(i => !brokenEngines.Contains(StrategyAt(i).IsWinws2)))
+            return true;
+        Write($"Драйвер zapret {(strategy.IsWinws2 ? "2.0" : "1.x")} не открылся — пробую альты другого движка");
+        return false;
+    }
+
+    /// <summary>Какие сервисы zapret отдаёт VPN — ровно эти (а не «добавить к прежним»).</summary>
+    private void SetZapretFallback(IEnumerable<Service> services, bool request = true)
     {
         bool changed;
         lock (_sync)
         {
-            changed = _zapretFallback.Count > 0;
+            var wanted = services.ToHashSet();
+            changed = !_zapretFallback.SetEquals(wanted);
             _zapretFallback.Clear();
+            _zapretFallback.UnionWith(wanted);
         }
-        if (changed)
+        if (changed && request)
             RequestVpn();
+    }
+
+    /// <summary>
+    /// Контрольный сайт не открылся при запущенном альте: останавливаем winws и проверяем ещё раз. Открылся —
+    /// значит, весь интернет ломает сам альт (winws остаётся остановленным). Нет — интернета нет вообще,
+    /// альт запускаем обратно.
+    /// </summary>
+    private async Task<bool> AltBreaksInternetAsync(Strategy strategy, CancellationToken ct)
+    {
+        _zapret.Stop();
+        var report = await ProbeZapretAsync(ct, []);
+        if (report.InternetOk)
+        {
+            Write($"Альт «{strategy.Id}» ломает весь интернет: без него контрольный сайт открывается — меняю альт");
+            return true;
+        }
+        await _zapret.StartAsync(strategy, ct);
+        return false;
     }
 
     private List<Service> ActiveZapretServices()
@@ -846,11 +1019,29 @@ public sealed class Watchdog
             return ZapretServices.Except(_zapretFallback).ToList();
     }
 
-    /// <summary>Проверка zapret: контрольный сайт и сервисы, которые он сейчас тянет, — напрямую.</summary>
-    private async Task<HealthReport> ProbeZapretAsync(CancellationToken ct)
+    /// <summary>
+    /// Проверка zapret: контрольный сайт и сервисы, которые он сейчас тянет (или <paramref name="only"/>), — напрямую.
+    /// Зависшая проверка не держит сторож дольше <see cref="WatchdogOptions.ProbeTimeout"/>.
+    /// </summary>
+    private async Task<HealthReport> ProbeZapretAsync(CancellationToken ct, IReadOnlyList<Service>? only = null)
     {
-        var services = ActiveZapretServices();
-        var report = await _probe.CheckAsync(services, services.ToHashSet(), ct);
+        var services = only ?? ActiveZapretServices();
+        HealthReport report;
+        using (var limit = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            limit.CancelAfter(_options.ProbeTimeout);
+            try
+            {
+                report = await _probe.CheckAsync(services, services.ToHashSet(), limit.Token);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                report = new HealthReport(services.ToDictionary(s => s, _ => false), InternetOk: true)
+                {
+                    Problems = services.ToDictionary(s => s, _ => $"проверка зависла дольше {_options.ProbeTimeout.TotalSeconds:0} с"),
+                };
+            }
+        }
         lock (_sync)
         {
             _zapretReport = report;

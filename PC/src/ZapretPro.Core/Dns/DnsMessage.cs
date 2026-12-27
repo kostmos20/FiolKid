@@ -76,6 +76,14 @@ public static class DnsMessage
         return answer;
     }
 
+    /// <summary>«Такого имени нет» (NXDOMAIN).</summary>
+    public static byte[] NameNotFound(ReadOnlySpan<byte> query)
+    {
+        var answer = EmptyAnswer(query);
+        answer[3] = (byte)((answer[3] & 0xF0) | 3);
+        return answer;
+    }
+
     /// <summary>Вопрос с одним именем, как его шлёт Windows (рекурсия запрошена).</summary>
     public static byte[] Query(string name, ushort type, ushort id)
     {

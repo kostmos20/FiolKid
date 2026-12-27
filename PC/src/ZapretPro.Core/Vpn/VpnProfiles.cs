@@ -97,6 +97,14 @@ public sealed class SubscriptionProfile : IVpnProfile, IRemeasurable
 
     // Замер серверов повторяем раз в сутки: серверы подписки и их загрузка меняются
     private static readonly TimeSpan BenchmarkLifetime = TimeSpan.FromHours(24);
+    // Выбранный вручную сервер не отвечает: как часто проверять, не ожил ли он, и насколько свежим должен
+    // быть замер, чтобы по нему считать сервер мёртвым
+    internal static readonly TimeSpan ManualRecheck = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan ManualDeadFresh = TimeSpan.FromMinutes(10);
+
+    /// <summary>Выбранный вручную сервер умер: какой и когда проверить его снова.</summary>
+    private (string Key, DateTimeOffset NextCheck)? _manualDown;
+    private string? _spareNoticeFor;
 
     public SubscriptionProfile(SubscriptionStore store, SubscriptionClient client, IVpnTunnel tunnel, TimeProvider? time = null,
         SettingsStore? settings = null, ServerBenchmark? benchmark = null)
@@ -108,8 +116,20 @@ public sealed class SubscriptionProfile : IVpnProfile, IRemeasurable
         _settings = settings;
         _benchmark = benchmark;
         if (_benchmark is not null)
+        {
             _benchmark.Log += m => Log?.Invoke(m);
+            RunBenchmark = _benchmark.RunAsync;
+        }
     }
+
+    /// <summary>Замер списка серверов (в тестах подменяется).</summary>
+    internal Func<IReadOnlyList<ProxyServer>, CancellationToken, Task<IReadOnlyList<ServerScore>>>? RunBenchmark { get; set; }
+
+    /// <summary>
+    /// Выбранный вручную сервер не отвечает, и программа временно идёт через лучшие живые (<see cref="ChosenNames"/>).
+    /// Настройка человека не меняется: ожил — возвращаемся на него.
+    /// </summary>
+    public bool ManualServerDown => _manualDown is not null;
 
     /// <summary>Сейчас идёт замер серверов — для экрана настроек.</summary>
     public bool Measuring { get; private set; }
@@ -201,9 +221,27 @@ public sealed class SubscriptionProfile : IVpnProfile, IRemeasurable
         {
             var manual = servers.FirstOrDefault(s => s.Key == settings.ManualServerKey);
             if (manual is not null)
-                return [manual];
+            {
+                if (await ManualAliveAsync(manual, settings, ct))
+                    return [manual];
+                // Ручной сервер мёртв — временно через лучшие живые из замера, иначе VPN лежал бы целиком
+                var spare = ServerBenchmark.Best((settings.ServerBenchmark ?? []).Where(s => s.Key != manual.Key))
+                    .Select(k => servers.FirstOrDefault(s => s.Key == k)).OfType<ProxyServer>().ToList();
+                if (spare.Count == 0)
+                    return [manual];
+                if (_spareNoticeFor != manual.Key)
+                {
+                    _spareNoticeFor = manual.Key;
+                    Log?.Invoke($"Выбранный вручную сервер «{manual.Name}» не отвечает — пока подключаюсь через " +
+                                $"{string.Join(", ", spare.Select(s => $"«{s.Name}»"))}. Выбор не меняю: проверяю его раз в " +
+                                $"{ManualRecheck.TotalMinutes:0} мин и вернусь, как только оживёт");
+                }
+                return spare;
+            }
             Log?.Invoke("Выбранного вручную сервера больше нет в подписке — выбираю сам");
         }
+        _manualDown = null;
+        _spareNoticeFor = null;
 
         if (settings is not null)
         {
@@ -212,7 +250,7 @@ public sealed class SubscriptionProfile : IVpnProfile, IRemeasurable
             var fresh = scores is { Count: > 0 } && settings.ServerBenchmarkAt is { } at && _time.GetUtcNow() - at < BenchmarkLifetime
                         && scores.All(s => keys.Contains(s.Key));
             // Замер гоняет трафик через каждый сервер — во время игры не надо
-            if (!fresh && _benchmark is not null && !(Hold() && scores is { Count: > 0 }))
+            if (!fresh && RunBenchmark is not null && !(Hold() && scores is { Count: > 0 }))
                 scores = (await MeasureAsync(servers, ct))?.ToList() ?? scores;
             var best = ServerBenchmark.Best(scores ?? []).Select(k => servers.FirstOrDefault(s => s.Key == k)).OfType<ProxyServer>().ToList();
             if (best.Count > 0)
@@ -222,6 +260,52 @@ public sealed class SubscriptionProfile : IVpnProfile, IRemeasurable
         // Один и тот же выбор серверов для одной и той же подписки: иначе конфиг менялся бы при каждом
         // обновлении списка и VPN зря переподключался бы
         return SingBoxConfig.Select(servers, random: new Random(StableHash(source)));
+    }
+
+    /// <summary>
+    /// Жив ли выбранный вручную сервер. Мёртвым считаем по свежему замеру (его делает программа, когда VPN не
+    /// отвечает); дальше раз в <see cref="ManualRecheck"/> меряем только его — ожил, значит возвращаемся.
+    /// </summary>
+    private async Task<bool> ManualAliveAsync(ProxyServer manual, AppSettings settings, CancellationToken ct)
+    {
+        var now = _time.GetUtcNow();
+        if (_manualDown?.Key != manual.Key)
+        {
+            _manualDown = null;
+            _spareNoticeFor = null;
+            var score = settings.ServerBenchmark?.FirstOrDefault(s => s.Key == manual.Key);
+            var fresh = settings.ServerBenchmarkAt is { } at && now - at < ManualDeadFresh;
+            if (score is not { Works: false } || !fresh)
+                return true;
+            _manualDown = (manual.Key, now + ManualRecheck);
+            return false;
+        }
+
+        if (now < _manualDown.Value.NextCheck || Hold() || RunBenchmark is null)
+            return false;
+        _manualDown = (manual.Key, now + ManualRecheck);
+        IReadOnlyList<ServerScore>? scores = null;
+        await _benchmarkGate.WaitAsync(ct);
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(60));
+            scores = await RunBenchmark([manual], limit.Token);
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException
+                                      or System.ComponentModel.Win32Exception || e is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            _benchmarkGate.Release();
+        }
+        if (scores?.FirstOrDefault() is not { Works: true })
+            return false;
+        _manualDown = null;
+        _spareNoticeFor = null;
+        Log?.Invoke($"Выбранный вручную сервер «{manual.Name}» снова отвечает — возвращаюсь на него");
+        return true;
     }
 
     public async Task<bool> RemeasureAsync(CancellationToken ct) =>
@@ -239,7 +323,7 @@ public sealed class SubscriptionProfile : IVpnProfile, IRemeasurable
 
     private async Task<IReadOnlyList<ServerScore>?> MeasureAsync(IReadOnlyList<ProxyServer> servers, CancellationToken ct)
     {
-        if (_benchmark is null || _settings is null)
+        if (RunBenchmark is null || _settings is null)
             return null;
         await _benchmarkGate.WaitAsync(ct);
         Measuring = true;
@@ -247,9 +331,14 @@ public sealed class SubscriptionProfile : IVpnProfile, IRemeasurable
         {
             // Сначала лучшие по типу: если серверов больше 40, меряем самые перспективные
             var candidates = SingBoxConfig.Select(servers, ServerBenchmark.MaxServers, new Random(1));
+            // Выбранный вручную — всегда в замере: по нему решаем, жив ли он
+            var settings = _settings.Load();
+            if (settings.ServerAutoSelect == false && servers.FirstOrDefault(s => s.Key == settings.ManualServerKey) is { } manual
+                && !candidates.Any(c => c.Key == manual.Key))
+                candidates = [manual, .. candidates.Take(ServerBenchmark.MaxServers - 1)];
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(TimeSpan.FromSeconds(120));
-            var scores = await _benchmark.RunAsync(candidates, limit.Token);
+            var scores = await RunBenchmark(candidates, limit.Token);
             _settings.Update(s =>
             {
                 s.ServerBenchmarkAt = _time.GetUtcNow();

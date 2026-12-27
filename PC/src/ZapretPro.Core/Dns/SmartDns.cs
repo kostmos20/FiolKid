@@ -12,6 +12,11 @@ namespace ZapretPro.Core.Dns;
 /// туннель только IPv4, и браузер иначе ушёл бы по IPv6 мимо него. Остальные вопросы уходят
 /// прежнему DNS (провайдера или роутера) как есть — российские сайты резолвятся как обычно.
 /// Любая ошибка — пересылаем прежнему DNS: интернет не должен ломаться из-за нашего DNS.
+/// <para>
+/// Провайдер может подменять ответы (с декабря 2026 в России так перехватывают UDP-запросы про YouTube и
+/// WhatsApp: «такого сайта нет»). На «нет адреса» от прежнего DNS переспрашиваем честные: 9.9.9.9 и 8.8.8.8
+/// по TCP, потом DNS-over-HTTPS по прямому IP, потом DNS через VPN. Так свой DNS полезен и без VPN.
+/// </para>
 /// </summary>
 public sealed class SmartDns : IAsyncDisposable
 {
@@ -23,6 +28,26 @@ public sealed class SmartDns : IAsyncDisposable
     /// настоящего сайта с таким именем быть не может.
     /// </summary>
     public const string HealthName = "fiolkid-health.invalid";
+
+    /// <summary>По ответу на это имя Firefox решает, включать ли свой DNS-over-HTTPS.</summary>
+    public const string FirefoxCanary = "use-application-dns.net";
+
+    /// <summary>Честные DNS по TCP: перехват в России бьёт по UDP, ответы по TCP почти всегда настоящие.</summary>
+    public static readonly IPEndPoint[] HonestTcpUpstreams =
+        [new(IPAddress.Parse("9.9.9.9"), 53), new(IPAddress.Parse("8.8.8.8"), 53)];
+
+    /// <summary>DNS-over-HTTPS по прямому IP — если и TCP на 53 закрыт.</summary>
+    private static readonly Uri[] DohUrls = [new("https://1.1.1.1/dns-query"), new("https://9.9.9.9/dns-query")];
+    private static readonly TimeSpan DohTimeout = TimeSpan.FromSeconds(3);
+    private static readonly Lazy<HttpClient> DohClient = new(() => new HttpClient(new SocketsHttpHandler
+    {
+        UseProxy = false,
+        ConnectTimeout = DohTimeout,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+    }) { Timeout = DohTimeout });
+
+    /// <summary>Где узнать настоящий адрес, когда прежний DNS сказал «нет». Подменяется в тестах.</summary>
+    internal Func<byte[], CancellationToken, Task<(byte[]? Answer, string Source)>> AskHonest { get; set; } = AskHonestAsync;
 
     // На каждый способ (UDP, затем TCP): вместе меньше, чем Windows ждёт ответа нашего DNS
     private static readonly TimeSpan UpstreamTimeout = TimeSpan.FromSeconds(1.5);
@@ -158,6 +183,10 @@ public sealed class SmartDns : IAsyncDisposable
 
         if (name == HealthName)
             return DnsMessage.EmptyAnswer(query);
+        // Канарейка Firefox: «такого имени нет» — и Firefox выключает свой DNS-over-HTTPS, спрашивает наш DNS.
+        // Иначе он узнавал бы адреса мимо нас, и сайты из списков не уходили бы в VPN
+        if (name.Equals(FirefoxCanary, StringComparison.OrdinalIgnoreCase))
+            return DnsMessage.NameNotFound(query);
         if (name.EndsWith("." + HealthName, StringComparison.OrdinalIgnoreCase))
         {
             lock (_healthSeen)
@@ -174,16 +203,20 @@ public sealed class SmartDns : IAsyncDisposable
         if (set is null)
         {
             var plain = await ForwardAsync(query, _normalUpstreams, ct);
-            if (tunnelUp && NoAddress(plain, type) && WorthAskingTunnel(name))
+            if (NoAddress(plain, type) && WorthAskingTunnel(name) && !HonestMissFresh(name, type))
             {
                 // Провайдер подменил ответ «такого сайта нет» (так бывает с www.youtube.com) или промолчал —
-                // берём адрес у DNS через VPN. Сам сайт по-прежнему идёт напрямую, через zapret
-                var secure = await ForwardAsync(query, _secureUpstreams, ct);
-                if (secure is not null && !NoAddress(secure, type))
+                // берём адрес у честных DNS. Сам сайт по-прежнему идёт напрямую, через zapret
+                var (honest, honestSource) = await AskHonest(query, ct);
+                if ((honest is null || NoAddress(honest, type)) && tunnelUp)
+                    (honest, honestSource) = (await ForwardAsync(query, _secureUpstreams, ct), "DNS через VPN");
+                if (honest is not null && !NoAddress(honest, type))
                 {
-                    NoteProviderMiss(name);
-                    plain = secure;
+                    NoteProviderMiss(name, honestSource);
+                    plain = DnsMessage.WithId(honest, DnsMessage.Id(query));
                 }
+                else
+                    NoteHonestMiss(name, type);
             }
             if (plain is null)
                 return DnsMessage.ServerFailure(query);
@@ -236,7 +269,10 @@ public sealed class SmartDns : IAsyncDisposable
         return answer;
     }
 
-    /// <summary>Ответа нет, «такого имени нет», сбой — или на вопрос об IPv4 ни одного адреса IPv4.</summary>
+    /// <summary>
+    /// Ответа нет, «такого имени нет», сбой — или на вопрос об IPv4 ни одного настоящего адреса IPv4
+    /// (заглушки 0.0.0.0 и 127.x — тоже подмена).
+    /// </summary>
     internal static bool NoAddress(byte[]? answer, ushort type)
     {
         if (answer is null || answer.Length < 12)
@@ -244,8 +280,110 @@ public sealed class SmartDns : IAsyncDisposable
         var code = answer[3] & 0x0F;
         if (code is 2 or 3)
             return true;
-        return type == DnsMessage.TypeA && code == 0 && DnsMessage.ReadARecords(answer).Count == 0;
+        if (type != DnsMessage.TypeA || code != 0)
+            return false;
+        try
+        {
+            return DnsMessage.ReadARecords(answer).All(a => IPAddress.IsLoopback(a) || a.Equals(IPAddress.Any));
+        }
+        catch (Exception e) when (e is IndexOutOfRangeException or ArgumentOutOfRangeException)
+        {
+            return true;
+        }
     }
+
+    /// <summary>
+    /// Честные DNS по очереди: 9.9.9.9 и 8.8.8.8 по TCP (сразу оба), потом DoH по прямому IP. Null — никто
+    /// не дал адреса.
+    /// </summary>
+    internal static async Task<(byte[]? Answer, string Source)> AskHonestAsync(byte[] query, CancellationToken ct)
+    {
+        DnsMessage.TryReadQuestion(query, out _, out var type, out _);
+        var tcp = await ForwardTcpAsync(query, HonestTcpUpstreams, ct);
+        if (tcp is not null && !NoAddress(tcp, type))
+            return (tcp, "9.9.9.9/8.8.8.8 по TCP");
+        foreach (var url in DohUrls)
+        {
+            var doh = await AskDohAsync(query, url, ct);
+            if (doh is not null && !NoAddress(doh, type))
+                return (doh, $"DoH {url.Host}");
+        }
+        return (tcp, "");
+    }
+
+    /// <summary>Все серверы сразу и только по TCP: UDP провайдер перехватывает.</summary>
+    internal static async Task<byte[]?> ForwardTcpAsync(byte[] query, IReadOnlyList<IPEndPoint> upstreams, CancellationToken ct)
+    {
+        DnsMessage.TryReadQuestion(query, out _, out var type, out _);
+        var pending = upstreams.Select(async u =>
+        {
+            try
+            {
+                var answer = await AskTcpAsync(query, u, ct);
+                return answer is not null && DnsMessage.IsResponseTo(answer, query) ? answer : null;
+            }
+            catch (Exception e) when (e is SocketException or IOException or OperationCanceledException)
+            {
+                return null;
+            }
+        }).ToList();
+        byte[]? fallback = null;
+        while (pending.Count > 0)
+        {
+            var done = await Task.WhenAny(pending);
+            pending.Remove(done);
+            var answer = await done;
+            if (answer is not null && !NoAddress(answer, type))
+                return answer;
+            fallback ??= answer;
+        }
+        return fallback;
+    }
+
+    private static async Task<byte[]?> AskDohAsync(byte[] query, Uri url, CancellationToken ct)
+    {
+        try
+        {
+            // По RFC 8484 id в DoH-запросе — 0; ответ потом получит id исходного вопроса
+            var body = DnsMessage.WithId(query, 0);
+            using var content = new ByteArrayContent(body);
+            content.Headers.ContentType = new("application/dns-message");
+            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = content };
+            request.Headers.Accept.ParseAdd("application/dns-message");
+            using var response = await DohClient.Value.SendAsync(request, ct);
+            if (!response.IsSuccessStatusCode)
+                return null;
+            var answer = await response.Content.ReadAsByteArrayAsync(ct);
+            return answer.Length >= 12 ? answer : null;
+        }
+        catch (Exception e) when (e is HttpRequestException or IOException or OperationCanceledException or SocketException)
+        {
+            return null;
+        }
+    }
+
+    // Имена, о которых и честные DNS сказали «нет»: опечатки и мёртвые сайты не переспрашиваем каждый раз
+    private static readonly TimeSpan HonestMissLifetime = TimeSpan.FromMinutes(10);
+    private readonly Dictionary<(string Name, ushort Type), DateTime> _honestMisses = [];
+
+    private bool HonestMissFresh(string name, ushort type)
+    {
+        lock (_honestMisses)
+            return _honestMisses.TryGetValue((name, type), out var at) && DateTime.UtcNow - at < HonestMissLifetime;
+    }
+
+    private void NoteHonestMiss(string name, ushort type)
+    {
+        lock (_honestMisses)
+        {
+            if (_honestMisses.Count > 2000)
+                _honestMisses.Clear();
+            _honestMisses[(name, type)] = DateTime.UtcNow;
+        }
+    }
+
+    /// <summary>Когда последний раз провайдер не дал адрес, а честный DNS дал (подмена). Null — не было.</summary>
+    public DateTime? LastProviderMiss { get; private set; }
 
     private static readonly string[] LocalSuffixes =
         [".local", ".lan", ".home", ".internal", ".localdomain", ".corp", ".arpa", ".invalid", ".test"];
@@ -256,17 +394,18 @@ public sealed class SmartDns : IAsyncDisposable
 
     private DateTime _lastProviderMissLog = DateTime.MinValue;
 
-    private void NoteProviderMiss(string name)
+    private void NoteProviderMiss(string name, string source)
     {
-        Remember($"{name}: DNS провайдера не дал адрес — взял через VPN (сайт идёт мимо VPN)");
+        Remember($"{name}: DNS провайдера не дал адрес — взял у {source} (сайт идёт мимо VPN)");
         var now = DateTime.UtcNow;
+        LastProviderMiss = now;
         lock (_recent)
         {
             if (now - _lastProviderMissLog < LogQuietPeriod)
                 return;
             _lastProviderMissLog = now;
         }
-        Log?.Invoke($"DNS провайдера не дал адрес {name} (похоже на подмену) — беру адрес у DNS через VPN, " +
+        Log?.Invoke($"Провайдер подменяет DNS: не дал адрес {name} — беру настоящий у {source}, " +
                     "сам сайт идёт напрямую через zapret");
     }
 

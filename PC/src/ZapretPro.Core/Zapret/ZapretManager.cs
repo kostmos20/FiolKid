@@ -17,6 +17,12 @@ public interface IZapretRunner
     /// бессмысленно: они упадут так же.
     /// </summary>
     bool DriverBroken { get; }
+
+    /// <summary>
+    /// При <see cref="DriverBroken"/>: поможет ли перезагрузка. Нет — если файлы драйвера удалил антивирус
+    /// или Windows не принимает драйвер: перезагружаться по кругу бесполезно, надо делать то, что в ошибке.
+    /// </summary>
+    bool RebootHelps => DriverBroken;
 }
 
 /// <summary>
@@ -56,6 +62,11 @@ public sealed class ZapretManager : IZapretRunner
 
     public bool DriverBroken { get; private set; }
 
+    public bool RebootHelps { get; private set; }
+
+    // Без этих файлов движок не запустится ни с одним альтом. Пропадают они почти всегда из-за антивируса
+    private static readonly string[] RequiredFiles = ["WinDivert.dll", "WinDivert64.sys", "cygwin1.dll"];
+
     /// <summary>Последние строки вывода winws — для отчёта.</summary>
     public IReadOnlyList<string> RecentOutput => _output.Lines;
 
@@ -65,6 +76,7 @@ public sealed class ZapretManager : IZapretRunner
         KillStrayWinws();
         LastError = null;
         DriverBroken = false;
+        RebootHelps = false;
 
         var engine = Layout(strategy);
         var winws = engine.Exe;
@@ -75,8 +87,17 @@ public sealed class ZapretManager : IZapretRunner
             LastError = $"Не найден {winws}. Возможно, его удалил антивирус.";
             return false;
         }
+        if (RequiredFiles.FirstOrDefault(f => !File.Exists(Path.Combine(engine.Bin, f))) is { } lost)
+        {
+            // Альты этого движка все упадут одинаково — для перебора это как сломанный драйвер
+            DriverBroken = true;
+            LastError = $"Нет файла {lost} в папке {engine.Bin} — скорее всего, его удалил антивирус. " +
+                        "Добавь папку FiolKid в исключения антивируса и скачай программу заново. Перезагрузка не поможет.";
+            return false;
+        }
 
         EnsureUserLists(engine.Lists);
+        ApplySteam(engine.Lists, SteamViaZapret);
         _output.Clear();
 
         var process = new Process
@@ -94,6 +115,8 @@ public sealed class ZapretManager : IZapretRunner
 
         try
         {
+            // Программу выключили, пока готовились, — не запускать winws, который уже некому остановить
+            ct.ThrowIfCancellationRequested();
             process.Start();
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -114,6 +137,14 @@ public sealed class ZapretManager : IZapretRunner
             await Task.Delay(50, ct);
         if (process.HasExited)
         {
+            // Дочитать вывод до конца: строка с ошибкой могла ещё не дойти
+            try
+            {
+                process.WaitForExit();
+            }
+            catch (InvalidOperationException)
+            {
+            }
             var lines = _output.Lines;
             var tail = string.Join(" | ", lines.TakeLast(3));
             var exitCode = process.ExitCode;
@@ -125,7 +156,9 @@ public sealed class ZapretManager : IZapretRunner
             {
                 DriverBroken = true;
                 var others = OtherBypassTools();
-                LastError = "Не открывается драйвер zapret (WinDivert). Перезагрузи компьютер — обычно это помогает. " +
+                var (advice, reboot) = ExplainDriverError(lines);
+                RebootHelps = reboot;
+                LastError = $"Не открывается драйвер zapret (WinDivert). {advice} " +
                             (others.Count > 0
                                 ? $"Ещё на компьютере есть другой обход блокировок ({string.Join(", ", others)}) — его нужно выключить или удалить. "
                                 : "") +
@@ -138,6 +171,34 @@ public sealed class ZapretManager : IZapretRunner
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// Что делать человеку по коду ошибки WinDivert и поможет ли перезагрузка. Коды — ошибки Windows,
+    /// которые winws печатает в строке «windivert: …».
+    /// </summary>
+    internal static (string Advice, bool RebootHelps) ExplainDriverError(IReadOnlyList<string> lines)
+    {
+        var codes = lines
+            .Where(l => l.Contains("windivert", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(l => System.Text.RegularExpressions.Regex.Matches(l, @"\b\d{1,5}\b").Select(m => int.Parse(m.Value)))
+            .ToHashSet();
+        if (codes.Contains(2) || codes.Contains(3))
+            return ("Нет файла драйвера WinDivert64.sys — скорее всего, его удалил антивирус. Добавь папку FiolKid в исключения " +
+                    "антивируса и скачай программу заново. Перезагрузка не поможет.", false);
+        if (codes.Contains(577))
+            return ("Windows не принимает подпись драйвера: его блокирует антивирус или включён режим, запрещающий такие " +
+                    "драйверы. Добавь папку FiolKid в исключения антивируса. Перезагрузка не поможет.", false);
+        if (codes.Contains(1275))
+            return ("Windows заблокировала драйвер: обычно это «Безопасность Windows → Безопасность устройства → Изоляция ядра → " +
+                    "Целостность памяти» или антивирус. Перезагрузка без этого не поможет.", false);
+        if (codes.Contains(1753) || codes.Contains(1058))
+            return ("Выключена служба Windows «Служба базовой фильтрации» (BFE) — без неё драйвер не работает. " +
+                    "Включи её и перезагрузи компьютер.", true);
+        if (codes.Contains(5))
+            return ("Отказано в доступе: драйвер не даёт загрузить антивирус или остался сломанный драйвер от другой программы " +
+                    "обхода. Добавь папку FiolKid в исключения антивируса и перезагрузи компьютер.", true);
+        return ("Перезагрузи компьютер — обычно это помогает.", true);
     }
 
     public void Stop()
@@ -196,6 +257,44 @@ public sealed class ZapretManager : IZapretRunner
         var root = Path.Combine(_zapretDir, "v2");
         var bin2 = Path.Combine(root, "bin");
         return (Path.Combine(bin2, "winws2.exe"), bin2, Path.Combine(root, "lists"), Path.Combine(root, "lua"));
+    }
+
+    /// <summary>Steam не открывается напрямую — убрать его из исключений и добавить в свой список zapret.</summary>
+    public bool SteamViaZapret { get; set; }
+
+    // Steam в исключениях Flowseal и наших (steamserver.net — вход в клиент)
+    internal static readonly string[] SteamExcluded = ["steampowered.com", "steamcommunity.com", "steamusercontent.com", "steamserver.net"];
+    internal static readonly string[] SteamDomains = [.. SteamExcluded, "steamstatic.com", "steamcontent.com", "steam-chat.com"];
+
+    /// <summary>
+    /// Пускает Steam через zapret или возвращает как было. Меняет list-exclude.txt и list-general-user.txt в папке
+    /// списков движка; лишний раз файлы не переписывает.
+    /// </summary>
+    internal static void ApplySteam(string listsDir, bool viaZapret)
+    {
+        try
+        {
+            Rewrite(Path.Combine(listsDir, "list-exclude.txt"), lines => viaZapret
+                ? lines.Where(l => !SteamExcluded.Contains(l.Trim(), StringComparer.OrdinalIgnoreCase)).ToList()
+                : [.. lines, .. SteamExcluded.Where(d => !lines.Contains(d, StringComparer.OrdinalIgnoreCase))]);
+            Rewrite(Path.Combine(listsDir, "list-general-user.txt"), lines => viaZapret
+                ? [.. lines, .. SteamDomains.Where(d => !lines.Contains(d, StringComparer.OrdinalIgnoreCase))]
+                : lines.Where(l => !SteamDomains.Contains(l.Trim(), StringComparer.OrdinalIgnoreCase)).ToList());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // Списки не переписались — альт всё равно запустится, просто Steam останется как был
+        }
+
+        static void Rewrite(string path, Func<List<string>, List<string>> change)
+        {
+            if (!File.Exists(path))
+                return;
+            var lines = File.ReadAllLines(path).Where(l => l.Trim().Length > 0).ToList();
+            var changed = change(lines);
+            if (!changed.SequenceEqual(lines))
+                File.WriteAllLines(path, changed);
+        }
     }
 
     /// <summary>Стратегии Flowseal ссылаются на пользовательские списки; без файлов winws не стартует.</summary>

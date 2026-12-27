@@ -76,6 +76,15 @@ public sealed class AppEngine
         {
             Write($"Не удалось вернуть DNS после прошлого запуска: {e.InnerException?.Message}");
         }
+        // Служба VPN от упавшей программы: VPN ещё не включён, так что любая наша служба — лишняя
+        try
+        {
+            Task.Run(() => VpnManager.RemoveLeftoverAsync()).Wait(TimeSpan.FromSeconds(20));
+        }
+        catch (AggregateException e)
+        {
+            Write($"Не удалось убрать службу VPN после прошлого запуска: {e.InnerException?.Message}");
+        }
 
         var routes = new TunnelRoutes(VpnManager.TunnelName);
         routes.Log += Write;
@@ -114,6 +123,7 @@ public sealed class AppEngine
         _watchdog.StatusChanged += s =>
         {
             Status = s;
+            GuardAgainstDnsSpoofing();
             StatusChanged?.Invoke();
         };
         _watchdog.Log += Write;
@@ -189,6 +199,135 @@ public sealed class AppEngine
     public TimeSpan? GamePing => _gamePing;
 
     public bool VpnTunnelUp => _vpn.TunnelRunning;
+
+    // ---------- Steam ----------
+
+    /// <summary>
+    /// Steam в исключениях zapret. Раз в 30 минут (первый раз — через 3 минуты после включения) проверяем его
+    /// напрямую. Не открывается, а интернет есть — пускаем через zapret и проверяем снова; не помогло — возвращаем.
+    /// </summary>
+    private async Task SteamLoopAsync(CancellationToken ct)
+    {
+        _zapret.SteamViaZapret = _settings.Load().SteamViaZapret;
+        await Task.Delay(TimeSpan.FromMinutes(3), ct);
+        while (true)
+        {
+            try
+            {
+                await CheckSteamAsync(ct);
+            }
+            catch (Exception e) when (e is System.Net.Http.HttpRequestException or IOException or InvalidOperationException)
+            {
+                Write($"Steam: проверка не удалась — {e.Message}");
+            }
+            await Task.Delay(TimeSpan.FromMinutes(30), ct);
+        }
+    }
+
+    private async Task CheckSteamAsync(CancellationToken ct)
+    {
+        // Через zapret уже пущен, альт перебирается или идёт игра (перезапуск zapret выкинул бы из неё) — не трогаем
+        if (_zapret.SteamViaZapret || Status.State is not (ZapretState.Working or ZapretState.Partial) || GameModeActive
+            || _games.Current.Playing)
+            return;
+        var (problem, internet) = await SteamProbe.CheckAsync(ct);
+        if (problem is null || !internet)
+            return;
+        // Второй раз — чтобы не перестраивать списки из-за единичного сбоя
+        await Task.Delay(TimeSpan.FromSeconds(20), ct);
+        (problem, internet) = await SteamProbe.CheckAsync(ct);
+        if (problem is null || !internet)
+            return;
+
+        Write($"Steam напрямую не открывается ({problem}) — пускаю его через zapret");
+        await SetSteamViaZapretAsync(true, ct);
+        await Task.Delay(TimeSpan.FromSeconds(5), ct);
+        var (after, _) = await SteamProbe.CheckAsync(ct);
+        if (after is null)
+        {
+            Write("Steam через zapret открывается — так и оставляю");
+            return;
+        }
+        Write($"Steam и через zapret не открывается ({after}) — возвращаю как было");
+        await SetSteamViaZapretAsync(false, ct);
+    }
+
+    private async Task SetSteamViaZapretAsync(bool on, CancellationToken ct)
+    {
+        _settings.Update(s => s.SteamViaZapret = on);
+        _zapret.SteamViaZapret = on;
+        // Списки читаются при запуске winws — перезапускаем текущий альт
+        await _watchdog.ApplyStrategySettingsAsync(ct);
+    }
+
+    // ---------- Подмена DNS провайдером ----------
+
+    private static readonly TimeSpan SpoofMemory = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan StandaloneDnsRetry = TimeSpan.FromMinutes(10);
+    private DateTime _standaloneDnsTriedAt = DateTime.MinValue;
+    private int _standaloneDnsBusy;
+    private string? _standaloneDnsError;
+
+    /// <summary>
+    /// Проверка увидела, что провайдер подменяет DNS (обычный ответ «нет адреса», честный — адрес), а VPN нет
+    /// или он лежит: браузер через DNS Windows получит подделку, хотя альт работает. Включаем свой DNS без VPN.
+    /// </summary>
+    private void GuardAgainstDnsSpoofing()
+    {
+        if (!IsOn || _vpn.TunnelRunning || _dnsHijack.Active || DirectNet.SpoofedHost(SpoofMemory) is not { } host)
+            return;
+        var now = DateTime.UtcNow;
+        if (now - _standaloneDnsTriedAt < StandaloneDnsRetry || Interlocked.Exchange(ref _standaloneDnsBusy, 1) == 1)
+            return;
+        _standaloneDnsTriedAt = now;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                Write($"Провайдер подменяет DNS: на {host} обычный DNS говорит «такого сайта нет», а честный даёт адрес. " +
+                      "Включаю свой DNS без VPN");
+                if (await _dnsHijack.StartStandaloneAsync())
+                    _standaloneDnsError = null;
+                else
+                {
+                    _standaloneDnsError = _dnsHijack.LastError;
+                    Write($"Свой DNS не включился: {_dnsHijack.LastError}. В браузере {host} может не открываться");
+                }
+            }
+            catch (Exception e) when (e is IOException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                _standaloneDnsError = e.Message;
+                Write($"Свой DNS не включился: {e.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _standaloneDnsBusy, 0);
+                StatusChanged?.Invoke();
+            }
+        });
+    }
+
+    /// <summary>
+    /// Для главного окна: провайдер подменяет DNS. Свой DNS это исправил — тихая строка; не смог — предупреждение.
+    /// Null — подмены не видно.
+    /// </summary>
+    public (string Text, bool Problem)? DnsSpoofText
+    {
+        get
+        {
+            if (!IsOn)
+                return null;
+            var host = DirectNet.SpoofedHost(SpoofMemory);
+            var fixedByUs = _dnsHijack.Active && _dnsHijack.LastProviderMiss is { } miss && DateTime.UtcNow - miss < SpoofMemory;
+            if (host is null && !fixedByUs)
+                return null;
+            if (_dnsHijack.Active)
+                return ("Провайдер подменяет DNS — адреса беру у честного DNS", false);
+            return _standaloneDnsError is { } error
+                ? ($"Провайдер подменяет DNS, а свой DNS не включился ({error})", true)
+                : ("Провайдер подменяет DNS — включаю свой DNS", false);
+        }
+    }
 
     public void SetGameMode(bool on)
     {
@@ -398,7 +537,7 @@ public sealed class AppEngine
         {
             try
             {
-                await Task.WhenAll(_watchdog.RunAsync(ct), RefreshListsLoopAsync(ct));
+                await Task.WhenAll(_watchdog.RunAsync(ct), RefreshListsLoopAsync(ct), SteamLoopAsync(ct));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -442,11 +581,14 @@ public sealed class AppEngine
         try
         {
             await _watchdog.StopAsync(CancellationToken.None);
+            // Свой DNS без VPN (от подмены провайдером) — тоже выключить и вернуть DNS Windows
+            await _dnsHijack.StopAsync();
         }
         catch (Exception e)
         {
             Write($"Ошибка при остановке: {e.Message}");
         }
+        _standaloneDnsError = null;
         Write("Выключено");
         StatusChanged?.Invoke();
     }
@@ -640,6 +782,7 @@ public sealed class AppEngine
     public string BuildReport()
     {
         var s = Status;
+        var settings0 = _settings.Load();
         var sb = new StringBuilder();
         sb.AppendLine($"FiolKid {typeof(AppEngine).Assembly.GetName().Version}, {DateTime.Now:yyyy-MM-dd HH:mm}, {Environment.OSVersion}");
         sb.AppendLine($"Включено: {(IsOn ? "да" : "нет")}; состояние: {s.State}; стратегия: {s.StrategyId ?? "—"} ({s.StrategyNumber} из {s.StrategyCount})");
@@ -648,6 +791,11 @@ public sealed class AppEngine
         sb.AppendLine($"Игровой режим: {(GameMode ? "включён" : "выключен")}" +
                       (_games.Current.Playing ? $", сейчас идёт: {_games.Current.Busy}" : "") +
                       (Games.Count > 0 ? $"; игры через VPN: {string.Join(", ", Games.Select(g => $"{g.Name} (адресов {g.LearnedAddresses.Count}, доменов {g.LearnedDomains.Count})"))}" : ""));
+        if (settings0.SteamViaZapret)
+            sb.AppendLine("Steam: напрямую не открывался — пущен через zapret");
+        if (DnsSpoofText is { } spoof)
+            sb.AppendLine($"{spoof.Text}; свой DNS: {(_dnsHijack.Active ? _dnsHijack.Standalone ? "без VPN" : "с VPN" : "выключен")}" +
+                          $"{(DirectNet.SpoofedHost(SpoofMemory) is { } spoofed ? $", последний подменённый: {spoofed}" : "")}");
         if (_vpn.Unstable)
             sb.AppendLine("DNS через VPN часто не отвечает: запросы через туннель теряются (бывает, когда ключ включён ещё на одном устройстве или сервер режет UDP)");
         foreach (var service in Enum.GetValues<Service>())
@@ -898,6 +1046,9 @@ public sealed class AppEngine
 
     /// <summary>Через какие серверы подписки сейчас подключено.</summary>
     public IReadOnlyList<string> ChosenServers => _subscription.ChosenNames;
+
+    /// <summary>Выбранный вручную сервер подписки не отвечает — временно идём через живые.</summary>
+    public bool ManualServerDown => _subscription.ManualServerDown;
 
     public void SetServerChoice(bool auto, string? manualKey)
     {

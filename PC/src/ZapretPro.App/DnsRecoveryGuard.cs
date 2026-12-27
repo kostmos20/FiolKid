@@ -114,6 +114,14 @@ internal static class DnsRecoveryGuard
             catch (AbandonedMutexException) { acquired = true; }
             if (!acquired)
                 return;
+            // Программа упала с включённым VPN — служба AmneziaWG осталась бы и поднималась при каждом включении ПК
+            try
+            {
+                Task.Run(() => VpnManager.RemoveLeftoverAsync()).Wait(TimeSpan.FromSeconds(30));
+            }
+            catch (AggregateException)
+            {
+            }
             for (var attempt = 0; attempt < 5; attempt++)
             {
                 try
